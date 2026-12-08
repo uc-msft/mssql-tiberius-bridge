@@ -51,6 +51,17 @@ and retain strict native-type and rounding assertions. Run them with
 before claiming float16 transport acceptance or removing an application's
 explicit CAST/text path. No negotiation override or implicit fallback is used.
 
+An Azure SQL Database dev target (12.0.2000.8, EngineEdition 5) subsequently
+acknowledged V2 and passed those tests plus `tests/vector_v2_acceptance.rs`.
+The latter checks live RPC/bulk golden vector bytes and typed NULLs, 3996/3997
+dimension boundaries, binary16 rounding and distance parity. On that target,
+V1 returns float16 columns as VARCHAR JSON while V2 returns native Float16;
+float32 remains native for both. Turning `PREVIEW_FEATURES` off did not prevent
+float16 RPC (including a fresh connection) or column creation. This closes the
+serializer acceptance gap on that Azure target, not SQL Server 2025 V2
+negotiation. Applications targeting CU10 must retain their explicit text/CAST
+path.
+
 ## Prepared table-valued parameters
 
 Ordinary TVP RPCs work on published 0.4.0. The bridge's eager prepared API uses

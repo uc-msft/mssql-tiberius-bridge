@@ -99,3 +99,8 @@ trybuild = "1"
 name = "row_streaming"
 harness = false
 required-features = ["_bench"]
+
+[[bench]]
+name = "tvp_openjson"
+harness = false
+required-features = ["_bench"]

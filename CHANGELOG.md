@@ -27,6 +27,8 @@ when the Release PR is opened.
   Prepared TVPs fail locally with an explicit native API limitation instead of
   sending an unsupported named `sp_execute` RPC.
 - Declared `Column::precision()` metadata through the public native getter.
+- Opt-in V2 wire/dimension/distance acceptance and a release-mode TVP/OPENJSON
+  benchmark with observed request bytes, RPC metrics and actual cardinalities.
 - Blocking Rust 1.97.0/current-stable CI, advisory beta, feature combinations,
   and a SQL Server 2025 CU10 + FTS Enterprise Developer fixture alongside stock.
 - Opt-in million-row bulk acceptance and native-baseline measurements.
@@ -38,8 +40,8 @@ when the Release PR is opened.
 ### Limitations
 
 - Native float16 transport needs negotiated V2, not just float16 SQL storage.
-  CU10 acceptance negotiated V1; the two strict V2 RPC/bulk acceptance tests
-  remain explicit opt-in tests pending a capable endpoint.
+  CU10 acceptance negotiated V1. An Azure SQL Database dev target passed the
+  opt-in V2 acceptance; this does not establish V2 support on SQL Server 2025.
 - `mssql-tds` remains at 0.4.0, without caller-configurable pre-allocation
   response/column limits. Streaming and output truncation are not substitutes.
 

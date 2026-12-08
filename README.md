@@ -200,6 +200,9 @@ The builder rejects nested TVPs, legacy LOBs, UDTs, vectors, variants and
 DEFAULT/order hints. TVPs buffer all rows and binding clones the native value:
 use lazy bulk for large loads. This API does not replace an application's
 OPENJSON path or establish that TVPs outperform it.
+The opt-in [TVP/OPENJSON benchmark](docs/tvp-openjson-benchmark.md) compares
+payload construction, observed request bytes, client/server timings and actual
+plans, including primary-key and plan-cache effects.
 
 Prepared TVPs are rejected locally: native 0.4.0 does not expose the numeric RPC
 operation needed to execute the bridge's eager raw prepared handle with a TVP.
@@ -253,14 +256,24 @@ copy and native values read back through either conversion surface.
 SQL Server 2025 float16 storage additionally requires database-scoped
 `PREVIEW_FEATURES = ON`. Storage support alone does not establish wire support:
 our SQL Server 2025 CU10 (17.0.5035.5) acceptance instance acknowledged V1
-despite that setting and a V2 request. Native float16 RPC/bulk acceptance
-therefore remains unverified on a V2-capable server. The strict acceptance
-tests are explicitly ignored by default, not reported as passing; run them
-against a V2-capable target with `TEST_DB_*` configured:
+despite that setting and a V2 request. An Azure SQL Database dev target did
+negotiate V2 and passed native RPC, prepared, streamed and bulk acceptance,
+including golden wire values, dimension boundaries, rounding and distance
+comparisons. That does **not** establish SQL Server 2025 V2 support.
+The target-dependent tests remain explicitly ignored by default; run them
+against an owned V2-capable target with `TEST_DB_*` configured:
 
 ```sh
 cargo test --locked --test native_types -- --ignored
+cargo test --locked --test vector_v2_acceptance -- --ignored --test-threads=1
 ```
+
+The second command requires `TEST_ALLOW_PREVIEW_TOGGLE=1` and an owned
+disposable `TEST_DB_NAME`: one test toggles and restores `PREVIEW_FEATURES`.
+Its wire-golden test requests plaintext data traffic on the isolated fixture;
+it never captures login credentials. The tested Azure target still accepted
+float16 RPC (including a fresh connection) and column creation with preview
+features off. Do not generalize that target-specific behavior to SQL Server.
 
 See [Microsoft's float16 prerequisites](https://learn.microsoft.com/sql/t-sql/data-types/vector-data-type-half-precision-float)
 and [upstream limits](docs/upstream-mssql-tds-gaps.md).
