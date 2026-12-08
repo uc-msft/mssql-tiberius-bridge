@@ -52,11 +52,12 @@
 //!
 //! | Flag | Default | Description |
 //! |------|---------|-------------|
-//! | `json` | off | Enables [`serde_json::Value`] support for [`FromSql`] and [`ToSql`] |
 //! | `time` | off | Enables `time` crate support for [`FromSql`] and [`ToSql`] |
 //! | `jiff` | off | Enables `jiff` crate support for [`FromSql`] and [`ToSql`] |
 //! | `serde` | off | Enables `serde::Deserialize` for [`Row`] (see [`serde_de`]) |
 //! | `arrow` | off | Enables [`BulkInsert::send_arrow`](crate::bulk::BulkInsert::send_arrow) for Apache Arrow `RecordBatch` input (see [`bulk_arrow`]) |
+//!
+//! Native [`JsonValue`] and [`VectorValue`] support is always available.
 //!
 //! # Modules
 //!
@@ -67,6 +68,8 @@
 //! - [`column`] — [`Column`] metadata, [`ColumnType`] enum
 //! - [`pool`] — Connection pooling via [`deadpool`]
 //! - [`prepared`] — [`PreparedStatement`] for server-side `sp_prepare`/`sp_execute`
+//! - [`transaction`] — borrowed [`Transaction`] guards with explicit completion
+//! - [`vector`] — validated native [`VectorValue`] bindings and reads
 //! - [`error`] — [`Error`] and [`Result`] types
 //!
 //! # Migration from tiberius
@@ -93,22 +96,28 @@ pub mod query;
 pub mod row;
 #[cfg(feature = "serde")]
 pub mod serde_de;
+pub mod transaction;
+pub mod vector;
 
 // Re-exports for ergonomic top-level access.
 pub use bulk::{
     BulkInsert, BulkLoadRequest, BulkLoadRow, ColumnMapping, ColumnMappingSource, IntoRow, TokenRow,
 };
-pub use client::Client;
+pub use client::{Client, ExecuteOptions};
 pub use column::{Collation, Column, ColumnType, MultiPartName};
 pub use compat::{
     ColumnData, FromSqlOwned, IntoSql, Query, QueryItem, QueryStream, ResultMetadata,
 };
-pub use config::{AuthMethod, Config, EncryptionLevel, Transport};
-pub use error::{Error, Result};
+pub use config::{AuthMethod, Config, EncryptionLevel, Transport, VectorVersion};
+pub use error::{Error, Result, SqlErrorInfo, SqlInfoMessage, SqlServerDiagnostics};
+/// Cooperative cancellation; keep polling the operation to finish ATTENTION cleanup.
+pub use mssql_tds::core::CancelHandle;
 pub use pool::{Pool, PooledConnection, RecyclingMethod, TdsManager};
 pub use prepared::PreparedStatement;
-pub use query::{DebugParams, ExecuteResult, QueryResult, ToSql};
+pub use query::{DebugParams, ExecuteResult, JsonValue, QueryResult, ToSql};
 pub use row::{ColumnIndex, FromSql, Row};
+pub use transaction::{Transaction, TransactionIsolationLevel};
+pub use vector::{VectorBaseType, VectorValue};
 
 // Re-export mssql-tds types that consumers might need for advanced use.
 /// The underlying mssql-tds client type, exposed for advanced operations

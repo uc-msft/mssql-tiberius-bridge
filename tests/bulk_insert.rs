@@ -11,6 +11,8 @@ use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::message::bulk_load::StreamingBulkLoadWriter;
 use mssql_tiberius_bridge::bulk::BulkLoadRow;
 use mssql_tiberius_bridge::{AuthMethod, Client, Config};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 fn test_config() -> Config {
     let password = match std::env::var("TEST_DB_PASSWORD") {
@@ -63,6 +65,69 @@ impl BulkLoadRow for Person {
         *column_index += 1;
         Ok(())
     }
+}
+
+struct TrackedRow {
+    id: i32,
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for TrackedRow {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl BulkLoadRow for TrackedRow {
+    async fn write_to_packet(
+        &self,
+        writer: &mut StreamingBulkLoadWriter<'_>,
+        column_index: &mut usize,
+    ) -> TdsResult<()> {
+        writer
+            .write_column_value(*column_index, &ColumnValues::Int(self.id))
+            .await?;
+        *column_index += 1;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn iterator_bulk_does_not_retain_the_input_across_batches() {
+    let mut client = Client::connect(&test_config()).await.expect("connect");
+    client
+        .execute("CREATE TABLE #StreamingBound (id int)", &[])
+        .await
+        .expect("create table");
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = AtomicUsize::new(0);
+    let rows = (0..10000).map(|id| {
+        let count = live.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(count, Ordering::SeqCst);
+        TrackedRow {
+            id,
+            live: Arc::clone(&live),
+        }
+    });
+    let result = client
+        .bulk_insert("#StreamingBound")
+        .batch_size(64)
+        .send(rows)
+        .await
+        .expect("stream lazy iterator");
+    assert_eq!(result.rows_affected, 10000);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "streaming may retain a current and a peeked row, not a batch or the whole iterator"
+    );
+    let rows = client
+        .simple_query("SELECT COUNT(*) AS n FROM #StreamingBound")
+        .await
+        .expect("count rows")
+        .into_first_result();
+    assert_eq!(rows.first().expect("count").get::<i32, _>("n"), Some(10000));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

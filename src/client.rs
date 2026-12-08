@@ -16,6 +16,8 @@ use crate::error::{Error, Result};
 use crate::operation::{ensure_usable, Operation};
 use crate::query::{build_params_with_string_encoding, ExecuteResult, QueryResult, ToSql};
 
+pub use mssql_tds::connection::tds_client::ExecuteOptions;
+
 /// An async SQL Server client with tiberius-style query methods.
 ///
 /// `Client` owns a single TCP connection to SQL Server. It is **not** `Clone`
@@ -48,8 +50,12 @@ use crate::query::{build_params_with_string_encoding, ExecuteResult, QueryResult
 /// [`reset_session`](Self::reset_session) is stricter: any failed or cancelled
 /// reset retires the connection rather than leaving a partially cleaned session.
 ///
-/// Native cooperative cancellation through `ExecuteOptions` is different: the
-/// native operation must keep being polled to finish its ATTENTION cleanup.
+/// Cooperative cancellation through [`ExecuteOptions`] is different: the
+/// operation must keep being polled to finish its ATTENTION cleanup. Use
+/// [`query_with_options`](Self::query_with_options) or
+/// [`execute_with_options`](Self::execute_with_options), then await completion
+/// even after cancelling the handle. [`cancel_query`](Self::cancel_query) can
+/// abandon unread results after a stream has been dropped between rows.
 /// Direct operations through [`inner_mut`](Self::inner_mut) bypass the bridge's
 /// guards; see that method's safety contract.
 ///
@@ -122,6 +128,67 @@ impl Client {
     /// needed to verify a server round trip. A known-dead client must be discarded.
     pub fn is_connection_dead(&self) -> bool {
         self.inner.is_connection_dead()
+    }
+
+    /// Whether the last observed server state contains an active transaction.
+    ///
+    /// This performs no I/O; unread responses may contain a state change.
+    pub fn has_active_transaction(&self) -> bool {
+        self.inner.has_active_transaction()
+    }
+
+    /// Begin a transaction that borrows this client until committed or rolled back.
+    ///
+    /// Nested transactions are rejected. Dropping the returned guard without a
+    /// successful commit or rollback retires the connection; no asynchronous
+    /// rollback is attempted from `Drop`. See [`Transaction`](crate::Transaction).
+    pub async fn begin_transaction(
+        &mut self,
+        isolation: crate::transaction::TransactionIsolationLevel,
+    ) -> Result<crate::transaction::Transaction<'_>> {
+        self.begin_transaction_with_options(isolation, ExecuteOptions::default())
+            .await
+    }
+
+    /// Begin a transaction with a native timeout or cooperative cancellation handle.
+    ///
+    /// Options apply to the transaction request, not to draining a prior response.
+    /// A failed or interrupted begin retires the connection, except when rejected
+    /// locally because a transaction is already active.
+    pub async fn begin_transaction_with_options(
+        &mut self,
+        isolation: crate::transaction::TransactionIsolationLevel,
+        options: ExecuteOptions<'_>,
+    ) -> Result<crate::transaction::Transaction<'_>> {
+        crate::transaction::Transaction::begin(self, isolation, options).await
+    }
+
+    /// Abandon unread results and await the native ATTENTION cleanup.
+    ///
+    /// Drop any borrowed stream first. `timeout_secs` bounds settlement, not
+    /// query execution; zero uses the driver's default settlement timeout.
+    /// A failed or interrupted cancellation retires the connection. Success
+    /// does not imply that prior writes or an active transaction were rolled back.
+    pub async fn cancel_query(&mut self, timeout_secs: u32) -> Result<()> {
+        let mut operation = Operation::new(&mut self.inner)?;
+        operation
+            .cancel_query(timeout_secs)
+            .await
+            .map_err(Error::Tds)?;
+        operation.complete(Ok(()))
+    }
+
+    /// Messages captured for the current or most recent command, including failures.
+    ///
+    /// The next command clears them. Statement errors retain INFO tokens here
+    /// rather than in [`Error::sql_server_diagnostics`].
+    pub fn info_messages(&self) -> &[crate::error::SqlInfoMessage] {
+        self.inner.info_messages()
+    }
+
+    /// Take the current command's informational messages before starting another command.
+    pub fn take_info_messages(&mut self) -> Vec<crate::error::SqlInfoMessage> {
+        self.inner.take_info_messages()
     }
 
     /// Reset and validate this session without closing its physical connection.
@@ -209,11 +276,23 @@ impl Client {
     ///
     /// Returns [`Error::Tds`] on SQL errors or connection issues.
     pub async fn simple_query(&mut self, sql: impl Into<String>) -> Result<QueryResult> {
+        self.simple_query_with_options(sql, ExecuteOptions::default())
+            .await
+    }
+
+    /// Execute a raw batch with native timeout and cooperative cancellation options.
+    ///
+    /// See [`Self::query_with_options`] for the cancellation and cleanup contract.
+    pub async fn simple_query_with_options(
+        &mut self,
+        sql: impl Into<String>,
+        options: ExecuteOptions<'_>,
+    ) -> Result<QueryResult> {
         let sql = sql.into();
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {
             operation.close_query().await.map_err(Error::Tds)?;
-            operation.execute(sql, ()).await.map_err(Error::Tds)?;
+            operation.execute(sql, options).await.map_err(Error::Tds)?;
             Self::collect_results(&mut operation).await
         }
         .await;
@@ -248,10 +327,27 @@ impl Client {
         sql: impl Into<String>,
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
+        self.query_with_options(sql, params, ExecuteOptions::default())
+            .await
+    }
+
+    /// Execute a query with native timeout and cooperative cancellation options.
+    ///
+    /// Options cover the new request and its result reads, not draining a prior
+    /// response. To bound that cleanup too, use an external timeout and discard
+    /// the client when it expires. After signalling a [`CancelHandle`](crate::CancelHandle),
+    /// keep awaiting this future so the driver can settle ATTENTION before reuse.
+    /// Dropping the future instead retains the usual connection-retirement rule.
+    pub async fn query_with_options(
+        &mut self,
+        sql: impl Into<String>,
+        params: &[&dyn ToSql],
+        options: ExecuteOptions<'_>,
+    ) -> Result<QueryResult> {
         let sql = sql.into();
 
         if params.is_empty() {
-            return self.simple_query(sql).await;
+            return self.simple_query_with_options(sql, options).await;
         }
 
         let rpc_params =
@@ -260,7 +356,7 @@ impl Client {
         let result = async {
             operation.close_query().await.map_err(Error::Tds)?;
             operation
-                .execute_sp_executesql(sql, rpc_params, ())
+                .execute_sp_executesql(sql, rpc_params, options)
                 .await
                 .map_err(Error::Tds)?;
             Self::collect_results(&mut operation).await
@@ -282,19 +378,33 @@ impl Client {
         sql: impl Into<String>,
         params: &[&dyn ToSql],
     ) -> Result<ExecuteResult> {
+        self.execute_with_options(sql, params, ExecuteOptions::default())
+            .await
+    }
+
+    /// Execute DML with native timeout and cooperative cancellation options.
+    ///
+    /// See [`Self::query_with_options`]. Cancellation is not proof that a write
+    /// did not happen; never automatically retry it based only on that error.
+    pub async fn execute_with_options(
+        &mut self,
+        sql: impl Into<String>,
+        params: &[&dyn ToSql],
+        options: ExecuteOptions<'_>,
+    ) -> Result<ExecuteResult> {
         let sql = sql.into();
         let mut operation = Operation::new(&mut self.inner)?;
         let result = async {
             operation.close_query().await.map_err(Error::Tds)?;
             let result = if params.is_empty() {
-                operation.execute(sql, ()).await.map_err(Error::Tds)?
+                operation.execute(sql, options).await.map_err(Error::Tds)?
             } else {
                 let rpc_params = build_params_with_string_encoding(
                     params,
                     self.send_string_parameters_as_unicode,
                 );
                 operation
-                    .execute_sp_executesql(sql, rpc_params, ())
+                    .execute_sp_executesql(sql, rpc_params, options)
                     .await
                     .map_err(Error::Tds)?
             };
@@ -346,7 +456,21 @@ impl Client {
         params: &[&dyn ToSql],
     ) -> std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<crate::row::Row>> + Send + 'a>>
     {
-        let mut items = self.query_compat(sql, params);
+        self.query_streamed_with_options(sql, params, ExecuteOptions::default())
+    }
+
+    /// Stream rows with native timeout and cooperative cancellation options.
+    ///
+    /// Keep polling after signalling cancellation to allow ATTENTION cleanup.
+    /// Dropping the stream during pending I/O still retires the client.
+    pub fn query_streamed_with_options<'a>(
+        &'a mut self,
+        sql: impl Into<String>,
+        params: &[&dyn ToSql],
+        options: ExecuteOptions<'a>,
+    ) -> std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<crate::row::Row>> + Send + 'a>>
+    {
+        let mut items = self.query_compat_with_options(sql, params, options);
         Box::pin(async_stream::try_stream! {
             while let Some(item) = std::future::poll_fn(|cx| {
                 std::pin::Pin::new(&mut items).poll_next(cx)
@@ -364,6 +488,18 @@ impl Client {
         sql: impl Into<String>,
         params: &[&dyn ToSql],
     ) -> crate::compat::QueryStream<'a> {
+        self.query_compat_with_options(sql, params, ExecuteOptions::default())
+    }
+
+    /// Stream compatibility metadata and rows with native execution options.
+    ///
+    /// See [`Self::query_with_options`] for the request/cleanup boundary.
+    pub fn query_compat_with_options<'a>(
+        &'a mut self,
+        sql: impl Into<String>,
+        params: &[&dyn ToSql],
+        options: ExecuteOptions<'a>,
+    ) -> crate::compat::QueryStream<'a> {
         let sql = sql.into();
         let rpc_params = if params.is_empty() {
             None
@@ -378,8 +514,8 @@ impl Client {
             let result: Result<()> = async {
                 operation.close_query().await.map_err(Error::Tds)?;
                 match rpc_params {
-                    None => operation.execute(sql, ()).await.map_err(Error::Tds)?,
-                    Some(p) => operation.execute_sp_executesql(sql, p, ()).await.map_err(Error::Tds)?,
+                    None => operation.execute(sql, options).await.map_err(Error::Tds)?,
+                    Some(p) => operation.execute_sp_executesql(sql, p, options).await.map_err(Error::Tds)?,
                 };
                 Ok(())
             }.await;

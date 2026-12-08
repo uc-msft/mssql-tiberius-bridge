@@ -4,6 +4,7 @@
 //! [`into_first_result()`](QueryResult::into_first_result) (single result set)
 //! and [`into_results()`](QueryResult::into_results) (multiple result sets).
 
+use mssql_tds::datatypes::sql_json::SqlJson;
 use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
@@ -427,6 +428,37 @@ impl<T: ToSql + Default> ToSql for Option<T> {
             }
             None => f.write_str("None"),
         }
+    }
+}
+
+/// An explicit SQL Server native `json` parameter.
+///
+/// Unlike the compatibility binding for [`serde_json::Value`], every variant
+/// is sent as `json`, including quoted strings, numbers, booleans and JSON
+/// `null`. [`JsonValue::default()`] is JSON `null`; `None::<JsonValue>` is a
+/// typed SQL NULL. Server-side restrictions still apply: SQL Server 2025
+/// currently accepts only objects and arrays as native JSON documents and
+/// rejects top-level scalars rather than converting them to SQL NULL.
+///
+/// ```rust
+/// use mssql_tiberius_bridge::JsonValue;
+/// use serde_json::json;
+///
+/// let document = JsonValue(json!({"enabled": true, "value": null}));
+/// let sql_null: Option<JsonValue> = None;
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JsonValue(pub serde_json::Value);
+
+impl From<serde_json::Value> for JsonValue {
+    fn from(value: serde_json::Value) -> Self {
+        Self(value)
+    }
+}
+
+impl ToSql for JsonValue {
+    fn to_sql(&self) -> SqlType {
+        SqlType::Json(Some(SqlJson::from(self.0.to_string())))
     }
 }
 
@@ -1378,5 +1410,36 @@ mod tests {
             return Err("expected NVarchar JSON text for object".into());
         }
         Ok(())
+    }
+
+    #[test]
+    fn native_json_preserves_every_json_variant() -> TestResult {
+        for value in [
+            json!(null),
+            json!(true),
+            json!(42),
+            json!(2.5),
+            json!("quoted \"string\""),
+            json!([1, null]),
+            json!({"value": null}),
+        ] {
+            let parameter = JsonValue(value.clone());
+            for unicode in [true, false] {
+                let SqlType::Json(Some(encoded)) =
+                    encode_string_parameters(parameter.to_sql(), unicode)
+                else {
+                    return Err("expected native JSON, not a scalar SQL type or SQL NULL".into());
+                };
+                ensure_equal(encoded.as_string(), value.to_string())?;
+            }
+        }
+        ensure(
+            matches!(None::<JsonValue>.to_sql(), SqlType::Json(None)),
+            "expected a typed native JSON SQL NULL",
+        )?;
+        let SqlType::Json(Some(encoded)) = Some(JsonValue::default()).to_sql() else {
+            return Err("JSON null must not become SQL NULL".into());
+        };
+        ensure_equal(encoded.as_string().as_str(), "null")
     }
 }

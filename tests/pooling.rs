@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use deadpool::managed::{Object, Timeouts};
 use futures_util::StreamExt;
-use mssql_tiberius_bridge::{AuthMethod, Client, Config, Error, Pool, RecyclingMethod, TdsManager};
+use mssql_tiberius_bridge::{
+    AuthMethod, Client, Config, Error, Pool, RecyclingMethod, TdsManager, TransactionIsolationLevel,
+};
 
 fn test_config() -> Option<Config> {
     let Ok(password) = std::env::var("TEST_DB_PASSWORD") else {
@@ -153,6 +155,43 @@ async fn native_pool_reset_isolates_borrowers_on_the_same_connection() {
         statement.query(&mut conn, &[]).await,
         Err(Error::InvalidPreparedStatement)
     ));
+}
+
+#[tokio::test]
+async fn abandoned_transaction_guard_is_discarded_instead_of_recycled() {
+    let Some(config) = test_config() else {
+        return;
+    };
+    let pool = TdsManager::create_pool(config, 1).expect("pool");
+    let mut conn = Box::pin(pool.get()).await.expect("checkout");
+    conn.simple_query("CREATE TABLE #AbandonedTransaction (n int)")
+        .await
+        .expect("create marker");
+    let mut tx = conn
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted)
+        .await
+        .expect("begin");
+    tx.execute("INSERT INTO #AbandonedTransaction VALUES (1)", &[])
+        .await
+        .expect("uncommitted insert");
+    drop(tx);
+    assert!(conn.is_connection_dead());
+    drop(conn);
+
+    let mut conn = tokio::time::timeout(Duration::from_secs(20), Box::pin(pool.get()))
+        .await
+        .expect("replacement deadline")
+        .expect("replacement");
+    assert_eq!(Object::metrics(&conn).recycle_count, 0);
+    assert_eq!(scalar(&mut conn, "SELECT @@TRANCOUNT").await, 0);
+    assert_eq!(
+        scalar(
+            &mut conn,
+            "SELECT CASE WHEN OBJECT_ID('tempdb..#AbandonedTransaction') IS NULL THEN 1 ELSE 0 END"
+        )
+        .await,
+        1
+    );
 }
 
 #[tokio::test]

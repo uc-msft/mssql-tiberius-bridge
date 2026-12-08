@@ -13,8 +13,8 @@ use mssql_tds::core::TdsResult;
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::message::bulk_load::StreamingBulkLoadWriter;
 use mssql_tiberius_bridge::{
-    AuthMethod, BulkInsert, BulkLoadRow, Client, Config, Error, Pool, RecyclingMethod, Result, Row,
-    TdsManager,
+    AuthMethod, BulkInsert, BulkLoadRow, CancelHandle, Client, Config, Error, ExecuteOptions, Pool,
+    RecyclingMethod, Result, Row, TdsManager, TransactionIsolationLevel,
 };
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -180,6 +180,213 @@ async fn execute_timeout_retires_connection() {
         }
         assert_retired(&mut client);
     }
+}
+
+#[tokio::test]
+async fn cooperative_query_and_execute_cancellation_finish_cleanup_before_reuse() {
+    let Some(mut client) = live_client().await else {
+        return;
+    };
+    for execute in [false, true] {
+        for parameterized in [false, true] {
+            let mut handle = CancelHandle::new();
+            handle.set_cancel_timeout_secs(5);
+            let params: &[&dyn mssql_tiberius_bridge::ToSql] =
+                if parameterized { &[&1i32] } else { &[] };
+            let sql = if parameterized {
+                "WAITFOR DELAY '00:00:05'; SELECT @P1 AS n"
+            } else {
+                WAIT_QUERY
+            };
+            let operation = async {
+                let options = ExecuteOptions::new().cancel(&handle);
+                if execute {
+                    client
+                        .execute_with_options(sql, params, options)
+                        .await
+                        .map(|_| ())
+                } else {
+                    client
+                        .query_with_options(sql, params, options)
+                        .await
+                        .map(|_| ())
+                }
+            };
+            let (result, ()) = tokio::join!(timeout(IO_BOUND, operation), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                handle.cancel();
+            });
+            assert!(matches!(
+                result.expect("cooperative cancellation did not settle"),
+                Err(Error::Tds(
+                    mssql_tds::error::Error::OperationCancelledError(_)
+                ))
+            ));
+            assert_select_one(&mut client).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_timeout_covers_result_collection() {
+    let Some(mut client) = live_client().await else {
+        return;
+    };
+    let result = timeout(
+        IO_BOUND,
+        client.simple_query_with_options(
+            "SELECT 1; RAISERROR ('flush', 0, 1) WITH NOWAIT; \
+             WAITFOR DELAY '00:00:05'; SELECT 2",
+            ExecuteOptions::new().timeout_secs(1),
+        ),
+    )
+    .await
+    .expect("native timeout did not settle");
+    assert!(matches!(
+        result,
+        Err(Error::Tds(mssql_tds::error::Error::TimeoutError(_)))
+    ));
+    assert_select_one(&mut client).await;
+}
+
+#[tokio::test]
+async fn streamed_cooperative_cancellation_finishes_cleanup_before_reuse() {
+    let Some(mut client) = live_client().await else {
+        return;
+    };
+    let mut handle = CancelHandle::new();
+    handle.set_cancel_timeout_secs(5);
+    let mut stream =
+        client.query_streamed_with_options(WAIT_QUERY, &[], ExecuteOptions::new().cancel(&handle));
+    let (result, ()) = tokio::join!(timeout(IO_BOUND, stream.next()), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handle.cancel();
+    });
+    assert!(matches!(
+        result
+            .expect("stream cancellation timed out")
+            .expect("stream error"),
+        Err(Error::Tds(
+            mssql_tds::error::Error::OperationCancelledError(_)
+        ))
+    ));
+    assert!(stream.next().await.is_none());
+    drop(stream);
+    assert_select_one(&mut client).await;
+}
+
+#[tokio::test]
+async fn explicit_cancel_query_settles_unread_stream_results() {
+    let Some(mut client) = live_client().await else {
+        return;
+    };
+    drop(delayed_results(&mut client).await);
+    timeout(IO_BOUND, client.cancel_query(5))
+        .await
+        .expect("cancellation settlement timed out")
+        .expect("cancel unread results");
+    assert_select_one(&mut client).await;
+}
+
+#[tokio::test]
+async fn transaction_guard_commit_rollback_and_nested_rejection_preserve_reuse() {
+    let Some(mut client) = live_client().await else {
+        return;
+    };
+    client
+        .simple_query("CREATE TABLE #GuardedTransaction (n int)")
+        .await
+        .expect("create table");
+    let mut tx = client
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted)
+        .await
+        .expect("begin");
+    assert!(tx.has_active_transaction());
+    assert!(matches!(
+        tx.begin_transaction(TransactionIsolationLevel::ReadCommitted)
+            .await,
+        Err(Error::Tds(mssql_tds::error::Error::UsageError(_)))
+    ));
+    assert!(!tx.is_connection_dead());
+    tx.execute("INSERT INTO #GuardedTransaction VALUES (@P1)", &[&1i32])
+        .await
+        .expect("insert");
+    tx.commit().await.expect("commit");
+    assert!(!client.has_active_transaction());
+
+    let mut tx = client
+        .begin_transaction(TransactionIsolationLevel::Serializable)
+        .await
+        .expect("begin");
+    tx.execute("INSERT INTO #GuardedTransaction VALUES (@P1)", &[&2i32])
+        .await
+        .expect("insert");
+    tx.rollback().await.expect("rollback");
+    assert!(!client.has_active_transaction());
+    let rows = client
+        .simple_query("SELECT n FROM #GuardedTransaction")
+        .await
+        .expect("read committed data")
+        .into_first_result();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows.first().expect("committed row").get::<i32, _>("n"),
+        Some(1)
+    );
+    assert_select_one(&mut client).await;
+}
+
+#[tokio::test]
+async fn interrupted_transaction_begin_and_completion_retire_connection() {
+    let Some(config) = live_config() else {
+        return;
+    };
+    let mut client = connect(&config).await;
+    drop(delayed_results(&mut client).await);
+    cancel_after_poll(client.begin_transaction(TransactionIsolationLevel::ReadCommitted)).await;
+    assert_retired(&mut client);
+
+    for commit in [false, true] {
+        let mut client = connect(&config).await;
+        let mut tx = client
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted)
+            .await
+            .expect("begin");
+        drop(delayed_results(&mut tx).await);
+        if commit {
+            cancel_after_poll(tx.commit()).await;
+        } else {
+            cancel_after_poll(tx.rollback()).await;
+        }
+        assert_retired(&mut client);
+    }
+}
+
+#[tokio::test]
+async fn dropped_or_failed_transaction_completion_retires_connection() {
+    let Some(config) = live_config() else {
+        return;
+    };
+    let mut client = connect(&config).await;
+    let tx = client
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted)
+        .await
+        .expect("begin");
+    drop(tx.rollback());
+    assert_retired(&mut client);
+
+    let mut client = connect(&config).await;
+    let mut tx = client
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted)
+        .await
+        .expect("begin");
+    tx.simple_query("ROLLBACK TRANSACTION")
+        .await
+        .expect("force invalid commit state");
+    tx.commit()
+        .await
+        .expect_err("cannot commit a rolled-back transaction");
+    assert_retired(&mut client);
 }
 
 #[tokio::test]
@@ -496,6 +703,10 @@ async fn all_entry_points_reject_native_dead_state_immediately() {
     assert_rejected(client.query("SELECT 1", &[]));
     assert_rejected(client.execute("SELECT @P1", &[&1i32]));
     assert_rejected(client.execute("SELECT 1", &[]));
+    assert_rejected(client.cancel_query(1));
+    assert_rejected(client.begin_transaction(TransactionIsolationLevel::ReadCommitted));
+    assert_rejected(client.query_with_options("SELECT 1", &[], ExecuteOptions::default()));
+    assert_rejected(client.execute_with_options("SELECT 1", &[], ExecuteOptions::default()));
     assert_rejected(client.prepare("SELECT 1", &[]));
     assert_rejected(client.query_prepared(&statement, &[&1i32]));
     assert_rejected(client.execute_prepared(&statement, &[&1i32]));

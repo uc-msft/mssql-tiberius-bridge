@@ -75,6 +75,15 @@
 //! [`batch_size`](BulkInsert::batch_size),
 //! [`timeout`](BulkInsert::timeout),
 //! [`notification_interval`](BulkInsert::notification_interval).
+//!
+//! # Memory behavior
+//!
+//! [`BulkInsert::send`] consumes an iterator lazily without collecting its rows.
+//! A pre-collected input still occupies its own memory, and batch size limits
+//! rows per batch, not bytes in an individual value.
+//! Awaiting a builder instead creates a [`BulkLoadRequest`], whose incremental
+//! [`send`](BulkLoadRequest::send) retains every row until finalization. Use the
+//! iterator API when the source must have bounded row retention.
 
 use std::future::{ready, IntoFuture, Ready};
 use std::time::Duration;
@@ -419,9 +428,9 @@ impl<'a> BulkInsert<'a> {
 
     /// Stream the row iterator to the server.
     ///
-    /// Each `R: BulkLoadRow` writes its columns directly into the streaming
-    /// TDS packet — no intermediate buffering, no allocation per row beyond
-    /// what the row itself owns.
+    /// Each `R: BulkLoadRow` writes its columns into the streaming TDS packet
+    /// without collecting the iterator. Individual column encoders can allocate
+    /// or copy data; this is a row-retention bound, not a byte-allocation cap.
     ///
     /// # Errors
     ///

@@ -127,6 +127,18 @@ jobs:
           grep -q "subject=CN.*localhost" /tmp/server-cert-summary.txt
           grep -q "CA:TRUE"               /tmp/server-cert-summary.txt
 
+      - name: Create native SQL Server 2025 test database
+        env:
+          SQLCMDPASSWORD: ${{ env.SA_PASSWORD }}
+        run: |
+          set -euo pipefail
+          docker exec -e SQLCMDPASSWORD mssql /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -C -b \
+            -Q 'CREATE DATABASE bridge_native_ci; ALTER DATABASE bridge_native_ci SET COMPATIBILITY_LEVEL = 170;'
+          docker exec -e SQLCMDPASSWORD mssql /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -C -b -d bridge_native_ci \
+            -Q 'ALTER DATABASE SCOPED CONFIGURATION SET PREVIEW_FEATURES = ON;'
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -157,7 +169,7 @@ jobs:
           TEST_DB_PORT: 1433
           TEST_DB_USER: sa
           TEST_DB_PASSWORD: ${{ env.SA_PASSWORD }}
-          TEST_DB_NAME: master
+          TEST_DB_NAME: bridge_native_ci
           # Hand the bridge our self-signed cert as a trust anchor for the
           # Strict-mode tests. The cert was generated with CA:TRUE above so
           # rustls accepts it as a root.

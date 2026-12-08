@@ -11,6 +11,27 @@ when the Release PR is opened.
 
 ## [Unreleased]
 
+### Added
+
+- Explicit native `JsonValue` bindings and reads, preserving JSON values versus
+  typed SQL NULL without changing bare `serde_json::Value` compatibility.
+- Validated `VectorValue` float32/float16 bindings, native reads, shaped NULLs,
+  and bulk-row conversions. `Config::vector_version` exposes Off/V1/V2 while
+  retaining the V2 default.
+- Structured SQL Server diagnostics and client INFO-message accessors.
+- Native execution options and cooperative cancellation for buffered and
+  streamed queries, plus explicit unread-result cancellation.
+- Borrowed transaction guards with explicit commit/rollback and fail-closed
+  retirement on abandoned or uncertain completion.
+
+### Limitations
+
+- Native float16 transport needs negotiated V2, not just float16 SQL storage.
+  CU10 acceptance negotiated V1; the two strict V2 RPC/bulk acceptance tests
+  remain explicit opt-in tests pending a capable endpoint.
+- `mssql-tds` remains at 0.4.0, without caller-configurable pre-allocation
+  response/column limits. Streaming and output truncation are not substitutes.
+
 ## [0.3.0](https://github.com/saurabh500/mssql-tiberius-bridge/compare/v0.2.0...v0.3.0) - 2026-11-07
 
 ### Added

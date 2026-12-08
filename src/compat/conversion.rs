@@ -119,6 +119,12 @@ impl ColumnData<'_> {
             ColumnData::Money(Some(value)) => ColumnValues::Money(value),
             ColumnData::SmallMoney(Some(value)) => ColumnValues::SmallMoney(value),
             ColumnData::Json(Some(value)) => ColumnValues::Json(SqlJson::from(value.into_owned())),
+            ColumnData::Native(SqlType::Vector(Some(value), count, base_type))
+                if value.dimension_count() == count && value.base_type() == base_type =>
+            {
+                ColumnValues::Vector(value)
+            }
+            ColumnData::Native(SqlType::Vector(None, _, _)) => ColumnValues::Null,
             ColumnData::Native(value) => {
                 return Err(Error::Conversion(format!(
                     "cannot decode bridge-native parameter {value:?} as a row value"
@@ -456,12 +462,19 @@ impl_into_sql_native!(
     Uuid => ColumnData::Guid(None),
     rust_decimal::Decimal => ColumnData::Numeric(None),
     serde_json::Value => ColumnData::Json(None),
+    crate::query::JsonValue => ColumnData::Json(None),
     chrono::NaiveDate => ColumnData::Date(None),
     chrono::NaiveTime => ColumnData::Time(None),
     chrono::NaiveDateTime => ColumnData::DateTime2(None),
     chrono::DateTime<chrono::FixedOffset> => ColumnData::DateTimeOffset(None),
     chrono::DateTime<chrono::Utc> => ColumnData::DateTimeOffset(None),
 );
+
+impl<'a> IntoSql<'a> for crate::vector::VectorValue {
+    fn into_sql(self) -> ColumnData<'a> {
+        ColumnData::from_native(NativeToSql::to_sql(&self))
+    }
+}
 
 #[cfg(feature = "time")]
 impl_into_sql_native!(
@@ -649,6 +662,8 @@ from_column_data_exact!(
     Uuid => [ColumnData::Guid(_)],
     Vec<u8> => [ColumnData::Binary(_)],
     serde_json::Value => [ColumnData::Json(_) | ColumnData::String(_)],
+    crate::query::JsonValue => [ColumnData::Json(_)],
+    crate::vector::VectorValue => [ColumnData::Native(SqlType::Vector(..))],
     chrono::NaiveDate => [ColumnData::Date(_)],
     chrono::NaiveTime => [ColumnData::Time(_)],
     chrono::NaiveDateTime =>
@@ -777,6 +792,8 @@ impl_from_sql_owned!(
     DecimalParts,
     rust_decimal::Decimal,
     serde_json::Value,
+    crate::query::JsonValue,
+    crate::vector::VectorValue,
     chrono::NaiveDate,
     chrono::NaiveTime,
     chrono::NaiveDateTime,
@@ -1237,6 +1254,65 @@ mod tests {
             Err(Error::Conversion(message))
                 if message.contains("bridge-native parameter")
         ));
+    }
+
+    #[test]
+    fn native_json_compatibility_reads_preserve_json_null_vs_sql_null() {
+        use crate::JsonValue;
+
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!({"values": [42, null]}),
+        ] {
+            assert_roundtrip(JsonValue(value));
+        }
+        assert_eq!(
+            JsonValue::from_sql_owned(None::<JsonValue>.into_sql()).expect("SQL NULL"),
+            None
+        );
+        assert!(matches!(
+            JsonValue::from_sql_owned("{}".into_sql()),
+            Err(Error::Conversion(_))
+        ));
+    }
+
+    #[test]
+    fn native_vectors_convert_to_bulk_row_values_without_losing_the_element_type() {
+        use crate::VectorValue;
+
+        for value in [
+            VectorValue::try_from_f32(vec![1.0, -2.0]).expect("float32"),
+            VectorValue::try_from_f16(vec![1.0, -2.0]).expect("float16"),
+        ] {
+            let column = value
+                .clone()
+                .into_sql()
+                .into_column_value()
+                .expect("vector row");
+            let decoded = <VectorValue as NativeFromSql>::from_sql(&column).expect("native vector");
+            assert_eq!(decoded, value);
+            assert_roundtrip(value.clone());
+
+            let null = VectorValue::null(2, value.base_type()).expect("typed null");
+            assert_eq!(
+                VectorValue::from_sql_owned(null.clone().into_sql()).expect("SQL NULL"),
+                None
+            );
+            assert_eq!(
+                null.into_sql().into_column_value().expect("null row"),
+                ColumnValues::Null
+            );
+        }
+
+        let value = SqlVector::try_from_f32(vec![1.0, 2.0]).expect("float32");
+        for (count, base_type) in [(3, VectorBaseType::Float32), (2, VectorBaseType::Float16)] {
+            assert!(matches!(
+                ColumnData::Native(SqlType::Vector(Some(value.clone()), count, base_type))
+                    .into_column_value(),
+                Err(Error::Conversion(_))
+            ));
+        }
     }
 
     #[test]

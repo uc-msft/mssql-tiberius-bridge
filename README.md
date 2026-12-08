@@ -11,7 +11,7 @@ A tiberius-compatible API bridge over Microsoft's [`mssql-tds`](https://crates.i
 - `row.get::<T, _>("column_name")` — named and indexed column access
 - `stream.into_first_result()` — collect results into `Vec<Row>`
 - `stream.into_row_stream()` — `Stream<Item = Result<Row>>` over a buffered `QueryResult` (rows pre-buffered)
-- `client.query_streamed(sql, params)` / `simple_query_streamed(sql)` — true wire-level row streaming for memory-bounded large result sets
+- `client.query_streamed(sql, params)` / `simple_query_streamed(sql)` — wire-level row streaming without buffering all rows (not a per-value allocation limit)
 - `client.ping()` — cached connection-health check without SQL or network I/O
 - `client.reset_session()` — native TDS session reset with `READ COMMITTED` isolation
 - `conn.query(sql, &[&param])` — positional `@P1, @P2` parameters
@@ -25,8 +25,10 @@ A tiberius-compatible API bridge over Microsoft's [`mssql-tds`](https://crates.i
 Requires Rust 1.97 or newer and uses edition 2024. Repository development and
 GitHub Actions use the pinned Rust 1.97.0 toolchain.
 
-Add `mssql-tiberius-bridge = "0.2.0"` to your Cargo dependencies. The bridge
-uses `mssql-tds` 0.3.0 from crates.io.
+Add `mssql-tiberius-bridge = "0.3.0"` to your Cargo dependencies. The bridge
+uses `mssql-tds` 0.4.0 from crates.io. APIs listed under
+[Unreleased](CHANGELOG.md#unreleased) require a source/git dependency until
+the next release.
 
 ```rust
 use mssql_tiberius_bridge::{Config, AuthMethod, Client};
@@ -111,6 +113,121 @@ polling through cleanup; an external timeout that drops the operation is differe
 Direct calls through `inner_mut()` bypass the bridge guards: after abandoning
 native I/O, mark the native client dead and discard it instead of returning it
 to a pool as healthy. See the `Client` rustdoc for the full contract.
+
+Use `ExecuteOptions::new().timeout_secs(seconds).cancel(&handle)` with
+`simple_query_with_options`, `query_with_options`, `execute_with_options`,
+`query_streamed_with_options`, or `query_compat_with_options`. The timeout
+and `CancelHandle` cover the new request and its result reads, **not draining
+an earlier response**. An outer timeout can bound that drain, but expiry retires
+the connection. To abandon unread streamed results, first drop the stream
+between rows and then await `client.cancel_query(settlement_timeout_secs)`.
+A failed or interrupted explicit cancellation always retires the connection.
+
+## Transactions and SQL diagnostics
+
+`Client::begin_transaction(isolation)` returns a guard that borrows the client.
+Its query, streaming, prepared, and bulk methods use the same connection:
+
+```rust
+use mssql_tiberius_bridge::TransactionIsolationLevel;
+
+let mut tx = client
+    .begin_transaction(TransactionIsolationLevel::ReadCommitted)
+    .await?;
+tx.execute("INSERT INTO items (id) VALUES (@P1)", &[&42i32]).await?;
+tx.commit().await?;
+```
+
+Call `commit()` or `rollback()` explicitly; both also have `*_with_options`
+variants, as does `begin_transaction`. Nested guards are rejected. Do not mix
+the guard with raw transaction-control SQL or `reset_session()`. Dropping an
+unfinished guard or interrupting/failing transaction completion retires the
+client. There is no asynchronous rollback in `Drop`: discard the client
+promptly to close the connection and release server-side transaction state.
+A failed commit can have an unknown outcome and must not be blindly retried.
+
+`Error::code()` returns the first SQL Server error number, not a parsed message.
+`sql_errors()` retains every error's number, state, severity (`class`), message,
+and optional server/procedure/line information in wire order.
+`sql_server_diagnostics()` borrows the original native diagnostics; non-server
+errors return `None`. Statement INFO messages are retained on the client:
+read `info_messages()` or `take_info_messages()` before the next command clears
+them. Login diagnostics can carry INFO messages inside the error.
+
+## Native SQL Server 2025 JSON and vectors
+
+Use `JsonValue` to bind a native `json` value. The existing bare
+`serde_json::Value` binding is unchanged: it maps variants to ordinary SQL
+scalars/text for compatibility.
+
+```rust
+use mssql_tiberius_bridge::JsonValue;
+use serde_json::json;
+
+let document = JsonValue(json!({"enabled": true, "values": [42, null]}));
+let missing: Option<JsonValue> = None;
+let rows = client
+    .query("SELECT @P1 AS document, @P2 AS missing", &[&document, &missing])
+    .await?
+    .into_first_result();
+let value: Option<JsonValue> = rows[0].get("document");
+```
+
+`JsonValue(json!(null))` and `JsonValue::default()` are JSON `null`, whereas
+`None::<JsonValue>` is typed SQL NULL. All JSON variants retain native JSON
+parameter typing, independent of string-encoding configuration. SQL Server
+2025 currently rejects top-level native JSON scalars, including JSON `null`;
+they are not silently replaced by SQL NULL. Objects, arrays, nested scalars,
+and nested nulls are supported. Reading `JsonValue` requires a native JSON
+column; it does not treat arbitrary SQL text as native JSON.
+
+`VectorValue::try_from_f32(Vec<f32>)` and `try_from_f16(Vec<f32>)` validate
+dimensions and finite elements before binding. Float32 permits 1..=1998
+dimensions; float16 permits 1..=3996 and rejects magnitudes above 65504.
+Float16 uses binary16 on the wire and `f32` in memory; rounding and underflow
+to zero are expected. Inspect `base_type()`, `dimension_count()`, and
+`as_f32()` on returned values. Use
+`VectorValue::null(dimensions, VectorBaseType::Float16)` for a shaped SQL NULL;
+there is deliberately no `Default` or `None::<VectorValue>` parameter binding.
+
+`Config::vector_version(VectorVersion::{Off,V1,V2})` controls the requested
+login feature. **The default remains V2.** Float16 RPC parameters, including
+typed NULLs, require the server to acknowledge V2; requesting V2 is not a
+guarantee. There is no implicit text/CAST fallback. Native JSON and vector
+values also implement `IntoSql` and compatibility reads (`compat::FromSql` and
+`FromSqlOwned`), so tuples converted with `IntoRow` can be sent through bulk
+copy and native values read back through either conversion surface.
+
+SQL Server 2025 float16 storage additionally requires database-scoped
+`PREVIEW_FEATURES = ON`. Storage support alone does not establish wire support:
+our SQL Server 2025 CU10 (17.0.5035.5) acceptance instance acknowledged V1
+despite that setting and a V2 request. Native float16 RPC/bulk acceptance
+therefore remains unverified on a V2-capable server. The strict acceptance
+tests are explicitly ignored by default, not reported as passing; run them
+against a V2-capable target with `TEST_DB_*` configured:
+
+```sh
+cargo test --locked --test native_types -- --ignored
+```
+
+See [Microsoft's float16 prerequisites](https://learn.microsoft.com/sql/t-sql/data-types/vector-data-type-half-precision-float)
+and [upstream limits](docs/upstream-mssql-tds-gaps.md).
+
+## Streaming bulk and response limits
+
+`client.bulk_insert(table).batch_size(64).send(lazy_iterator).await` consumes
+rows as they are written; it does not collect the iterator. Batch size limits
+rows per native batch, not the size of one row or column. Conversely,
+`client.bulk_insert(table).await?` creates the Tiberius-compatible
+`BulkLoadRequest`: its `send(row)` retains every row until `finalize()`.
+Use the iterator API for bounded row retention.
+
+`mssql-tds` 0.4.0 has **no caller-configured pre-allocation response or column
+budget**. Row streaming, output truncation, `SET TEXTSIZE`, and post-decoding
+checks do not protect against allocation of a large individual value or
+metadata. Do not expose unrestricted SQL on the assumption that these APIs
+enforce such a cap. A native decoder limit covering all allocation and drain
+paths is still required; see [the dependency gap](docs/upstream-mssql-tds-gaps.md#pre-allocation-response-and-column-limits).
 
 ## Spatial values
 

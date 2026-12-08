@@ -26,6 +26,8 @@ use mssql_tds::security::SecurityContextProvider;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use mssql_tds::connection::client_context::VectorVersion;
+
 /// The driver name sent in the TDS Login7 packet and UserAgent feature extension.
 /// Follows the MS driver naming convention (e.g., `MS-TDS`, `MS-PYTHON`).
 const DRIVER_NAME: &str = "MS-TIB-BRID";
@@ -175,6 +177,7 @@ pub struct Config {
     instance_name: Option<String>,
     client_name: Option<String>,
     send_string_parameters_as_unicode: bool,
+    vector_version: VectorVersion,
     multi_subnet_failover: bool,
     transport: Transport,
     security_context_provider: Option<ProviderHandle>,
@@ -210,6 +213,7 @@ impl Config {
             instance_name: None,
             client_name: None,
             send_string_parameters_as_unicode: true,
+            vector_version: VectorVersion::V2,
             multi_subnet_failover: false,
             transport: Transport::Tcp,
             security_context_provider: None,
@@ -305,6 +309,17 @@ impl Config {
 
     pub(crate) fn string_parameters_as_unicode(&self) -> bool {
         self.send_string_parameters_as_unicode
+    }
+
+    /// Request a native vector feature version during login (default: V2).
+    ///
+    /// V2 permits float16 and float32; V1 permits float32 only; Off disables
+    /// vector negotiation. The request is not a guarantee of server support:
+    /// mssql-tds rejects float16 parameters, including typed NULLs, unless the
+    /// server acknowledges V2. It never silently sends a float32 replacement.
+    pub fn vector_version(&mut self, version: VectorVersion) -> &mut Self {
+        self.vector_version = version;
+        self
     }
 
     /// Send `ApplicationIntent=ReadOnly` in the login (mirrors tiberius'
@@ -539,6 +554,7 @@ impl Config {
         };
 
         ctx.multi_subnet_failover = Some(self.multi_subnet_failover);
+        ctx.vector_version = self.vector_version;
         ctx.security_context_provider = self
             .security_context_provider
             .as_ref()
@@ -615,6 +631,19 @@ mod tests {
         let cfg = Config::new();
         assert_eq!(cfg.get_addr(), "localhost:1433");
         assert_eq!(cfg.datasource_string(), "tcp:localhost,1433");
+    }
+
+    #[test]
+    fn vector_version_is_forwarded_without_changing_the_native_default() {
+        let mut cfg = Config::new();
+        assert_eq!(
+            cfg.to_client_context().vector_version,
+            ClientContext::default().vector_version
+        );
+        for version in [VectorVersion::Off, VectorVersion::V1, VectorVersion::V2] {
+            cfg.vector_version(version);
+            assert_eq!(cfg.clone().to_client_context().vector_version, version);
+        }
     }
 
     #[test]

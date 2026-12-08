@@ -501,6 +501,15 @@ impl<'a> FromSql<'a> for serde_json::Value {
     }
 }
 
+impl<'a> FromSql<'a> for crate::query::JsonValue {
+    fn from_sql(val: &'a ColumnValues) -> Option<Self> {
+        match val {
+            ColumnValues::Json(json) => serde_json::from_slice(&json.bytes).ok().map(Self),
+            _ => None,
+        }
+    }
+}
+
 impl<'a> FromSql<'a> for &'a str {
     fn from_sql(_val: &'a ColumnValues) -> Option<Self> {
         // Can't borrow from ColumnValues directly (UTF-16 internal).
@@ -1002,6 +1011,33 @@ mod tests {
             .collect();
         let schema = Arc::new(RowSchema { columns, name_map });
         Row::from_schema(schema, values)
+    }
+
+    #[test]
+    fn native_json_read_distinguishes_json_null_from_sql_null() {
+        use crate::query::JsonValue;
+
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!("text"),
+            serde_json::json!({"value": [1, null]}),
+        ] {
+            let column = ColumnValues::Json(SqlJson::from(value.to_string()));
+            assert_eq!(JsonValue::from_sql(&column), Some(JsonValue(value)));
+        }
+        assert_eq!(JsonValue::from_sql(&ColumnValues::Null), None);
+        assert_eq!(
+            JsonValue::from_sql(&ColumnValues::String(SqlString::from_utf8_string(
+                "{}".into()
+            ))),
+            None
+        );
+        for bytes in [b"not json".to_vec(), vec![0xff]] {
+            assert_eq!(
+                JsonValue::from_sql(&ColumnValues::Json(SqlJson::new(bytes))),
+                None
+            );
+        }
     }
 
     #[test]
