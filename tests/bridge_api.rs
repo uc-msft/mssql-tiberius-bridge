@@ -1,10 +1,11 @@
-//! Live acceptance for structured errors, TVPs, and declared precision.
+//! Live acceptance for decoding budgets, structured errors, TVPs, and precision.
 //! Uses only owned temporary tables and uniquely named table types.
 
+use deadpool::managed::Object;
 use futures_util::TryStreamExt;
 use mssql_tiberius_bridge::{
-    AuthMethod, Client, Config, Error, ExecuteOptions, Query, SqlType, TvpBuilder, TvpColumnDef,
-    TvpTypeName,
+    AuthMethod, Client, Config, DecodeLimitKind, DecodeLimits, Error, ExecuteOptions, Query,
+    SqlType, TdsError, TdsManager, TvpBuilder, TvpColumnDef, TvpTypeName,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,6 +43,262 @@ fn unique_name(prefix: &str) -> String {
             .expect("clock after epoch")
             .as_nanos()
     )
+}
+
+const PUBLIC_RESPONSE_CAP: usize = 2_162_688;
+const LARGE_BINARY: &str =
+    "SELECT CONVERT(varbinary(max), REPLICATE(CAST('x' AS varchar(max)), 8192)) AS payload";
+const UNREAD_LARGE_BINARY: &str =
+    "SELECT 1 AS n; SELECT CONVERT(varbinary(max), REPLICATE(CAST('x' AS varchar(max)), 8192)) AS payload";
+
+fn assert_decode_limit(error: &Error, kind: DecodeLimitKind, limit: usize) {
+    let details = match error {
+        Error::Tds(TdsError::DecodeLimitExceeded {
+            kind,
+            limit,
+            attempted,
+        }) => Some((*kind, *limit, *attempted)),
+        _ => None,
+    }
+    .expect("structured native decode-limit error");
+    assert_eq!(details.0, kind);
+    assert_eq!(details.1, limit);
+    assert!(details.2 > limit);
+    assert!(error.is_connection_dead());
+    assert!(!error.is_transient());
+    assert_eq!(error.code(), None);
+}
+
+async fn assert_decode_retired(client: &mut Client) {
+    assert!(client.is_connection_dead());
+    assert!(matches!(
+        client.ping().await,
+        Err(Error::Tds(TdsError::ConnectionClosed(_)))
+    ));
+    assert!(matches!(
+        client.simple_query("SELECT 1").await,
+        Err(Error::Tds(TdsError::ConnectionClosed(_)))
+    ));
+}
+
+#[tokio::test]
+async fn decode_limits_leave_default_connections_unlimited() {
+    let Some(mut config) = test_config() else {
+        return;
+    };
+    let sql = format!(
+        "SELECT CONVERT(varbinary(max), REPLICATE(CAST('x' AS varchar(max)), {})) AS payload",
+        PUBLIC_RESPONSE_CAP + 1
+    );
+    let mut unlimited = Client::connect(&config)
+        .await
+        .expect("unlimited connection");
+    let rows = unlimited
+        .simple_query(&sql)
+        .await
+        .expect("default has no decode budget")
+        .into_first_result();
+    assert_eq!(
+        rows.first()
+            .expect("payload row")
+            .get::<&[u8], _>("payload")
+            .expect("binary payload")
+            .len(),
+        PUBLIC_RESPONSE_CAP + 1
+    );
+    config.decode_limits(Some(DecodeLimits {
+        max_response_bytes: PUBLIC_RESPONSE_CAP,
+        max_column_bytes: PUBLIC_RESPONSE_CAP,
+    }));
+    let mut bounded = Client::connect(&config).await.expect("bounded connection");
+    let error = bounded
+        .simple_query(&sql)
+        .await
+        .err()
+        .expect("oversized response is rejected");
+    let kind = match &error {
+        Error::Tds(TdsError::DecodeLimitExceeded { kind, .. }) => Some(*kind),
+        _ => None,
+    }
+    .expect("native budget scope");
+    assert_decode_limit(&error, kind, PUBLIC_RESPONSE_CAP);
+    assert_decode_retired(&mut bounded).await;
+}
+
+#[tokio::test]
+async fn decode_column_limits_cover_batch_rpc_and_streaming_values() {
+    let Some(mut config) = test_config() else {
+        return;
+    };
+    config.decode_limits(Some(DecodeLimits {
+        max_response_bytes: PUBLIC_RESPONSE_CAP,
+        max_column_bytes: 4096,
+    }));
+    for mode in ["batch", "rpc", "execute", "rows", "rpc_rows", "compat"] {
+        let mut client = Client::connect(&config).await.expect("bounded connection");
+        let error = match mode {
+            "batch" => client.simple_query(LARGE_BINARY).await.err(),
+            "rpc" => client
+                .query(
+                    "SELECT CONVERT(varbinary(max), REPLICATE(CAST('x' AS varchar(max)), @P1)) AS payload",
+                    &[&8192_i32],
+                )
+                .await
+                .err(),
+            "execute" => client.execute(LARGE_BINARY, &[]).await.err(),
+            "rows" => client
+                .simple_query_streamed(
+                    "SELECT REPLICATE(CAST(N'x' AS nvarchar(max)), 1800) AS payload",
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .err(),
+            "rpc_rows" => client
+                .query_streamed(
+                    "SELECT REPLICATE(CAST(N'x' AS nvarchar(max)), @P1) AS payload",
+                    &[&1800_i32],
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .err(),
+            _ => client
+                .query_compat(
+                    "SELECT REPLICATE(CAST(N'x' AS nvarchar(max)), 1800) AS payload",
+                    &[],
+                )
+                .try_collect::<Vec<_>>()
+                .await
+                .err(),
+        }
+        .expect("cell exceeds its native reservation budget");
+        assert_decode_limit(&error, DecodeLimitKind::Column, 4096);
+        assert_decode_retired(&mut client).await;
+    }
+}
+
+#[tokio::test]
+async fn decode_zero_column_budget_allows_only_null_and_empty_values() {
+    let Some(mut config) = test_config() else {
+        return;
+    };
+    config.decode_limits(Some(DecodeLimits {
+        max_response_bytes: PUBLIC_RESPONSE_CAP,
+        max_column_bytes: 0,
+    }));
+    let mut client = Client::connect(&config).await.expect("bounded connection");
+    let rows = client
+        .simple_query(
+            "SELECT CAST(NULL AS nvarchar(max)) AS n, \
+             CAST(N'' AS nvarchar(max)) AS e, CAST(0x AS varbinary(max)) AS b",
+        )
+        .await
+        .expect("NULL and empty values need no column reservation")
+        .into_first_result();
+    let row = rows.first().expect("one row");
+    assert_eq!(row.get::<&str, _>("n"), None);
+    assert_eq!(row.get::<&str, _>("e"), Some(""));
+    assert_eq!(row.get::<&[u8], _>("b"), Some([].as_slice()));
+    let error = client
+        .simple_query("SELECT CAST(N'x' AS nvarchar(max))")
+        .await
+        .err()
+        .expect("zero does not mean unlimited");
+    assert_decode_limit(&error, DecodeLimitKind::Column, 0);
+    assert_decode_retired(&mut client).await;
+}
+
+#[tokio::test]
+async fn decode_response_budget_spans_results_but_not_completed_commands() {
+    let Some(mut config) = test_config() else {
+        return;
+    };
+    config.decode_limits(Some(DecodeLimits {
+        max_response_bytes: 100_000,
+        max_column_bytes: 4096,
+    }));
+    let mut client = Client::connect(&config).await.expect("bounded connection");
+    let one_result = "SELECT CONVERT(varbinary(2048), REPLICATE('x', 2048)) AS payload \
+                      FROM GENERATE_SERIES(1, 20)";
+    for _ in 0..2 {
+        let rows = client
+            .simple_query(one_result)
+            .await
+            .expect("each separate command fits the response budget")
+            .into_first_result();
+        assert_eq!(rows.len(), 20);
+    }
+    let error = client
+        .simple_query(format!("{one_result}; {one_result}"))
+        .await
+        .err()
+        .expect("combined result sets exceed the response budget");
+    assert_decode_limit(&error, DecodeLimitKind::Response, 100_000);
+    assert_decode_retired(&mut client).await;
+}
+
+#[tokio::test]
+async fn decode_limit_in_unread_results_retires_next_query_reset_and_cancel() {
+    let Some(mut config) = test_config() else {
+        return;
+    };
+    config.decode_limits(Some(DecodeLimits {
+        max_response_bytes: PUBLIC_RESPONSE_CAP,
+        max_column_bytes: 4096,
+    }));
+    for cleanup in ["query", "reset", "cancel"] {
+        let mut client = Client::connect(&config).await.expect("bounded connection");
+        let mut rows = client.simple_query_streamed(UNREAD_LARGE_BINARY);
+        assert_eq!(
+            rows.try_next()
+                .await
+                .expect("first row")
+                .expect("one row")
+                .get::<i32, _>("n"),
+            Some(1)
+        );
+        drop(rows);
+        assert!(!client.is_connection_dead());
+        let error = match cleanup {
+            "reset" => client.reset_session().await.err(),
+            "cancel" => client.cancel_query(5).await.err(),
+            _ => client.simple_query("SELECT 2").await.err(),
+        }
+        .expect("unread-result drain must enforce the original budget");
+        assert_decode_limit(&error, DecodeLimitKind::Column, 4096);
+        assert_decode_retired(&mut client).await;
+    }
+}
+
+#[tokio::test]
+async fn decode_limit_during_pool_reset_replaces_the_connection() {
+    let Some(mut config) = test_config() else {
+        return;
+    };
+    config.decode_limits(Some(DecodeLimits {
+        max_response_bytes: PUBLIC_RESPONSE_CAP,
+        max_column_bytes: 4096,
+    }));
+    let pool = TdsManager::create_pool(config, 1).expect("pool");
+    let mut client = Box::pin(pool.get()).await.expect("first checkout");
+    let mut rows = client.simple_query_streamed(UNREAD_LARGE_BINARY);
+    rows.try_next().await.expect("first row").expect("one row");
+    drop(rows);
+    assert!(!client.is_connection_dead());
+    drop(client);
+
+    let mut replacement = Box::pin(pool.get()).await.expect("replacement checkout");
+    assert_eq!(Object::metrics(&replacement).recycle_count, 0);
+    replacement
+        .simple_query("SELECT 1")
+        .await
+        .expect("replacement is usable");
+    let error = replacement
+        .simple_query(LARGE_BINARY)
+        .await
+        .err()
+        .expect("replacement retains the configured limits");
+    assert_decode_limit(&error, DecodeLimitKind::Column, 4096);
+    assert_decode_retired(&mut replacement).await;
 }
 
 #[tokio::test]

@@ -22,6 +22,7 @@ use mssql_tds::connection::client_context::{
     ClientContext, DriverVersion, TdsAuthenticationMethod,
 };
 use mssql_tds::core::EncryptionSetting;
+use mssql_tds::decode_limits::DecodeLimits;
 use mssql_tds::security::SecurityContextProvider;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -178,6 +179,7 @@ pub struct Config {
     client_name: Option<String>,
     send_string_parameters_as_unicode: bool,
     vector_version: VectorVersion,
+    decode_limits: Option<DecodeLimits>,
     multi_subnet_failover: bool,
     transport: Transport,
     security_context_provider: Option<ProviderHandle>,
@@ -214,6 +216,7 @@ impl Config {
             client_name: None,
             send_string_parameters_as_unicode: true,
             vector_version: VectorVersion::V2,
+            decode_limits: None,
             multi_subnet_failover: false,
             transport: Transport::Tcp,
             security_context_provider: None,
@@ -319,6 +322,21 @@ impl Config {
     /// server acknowledges V2. It never silently sends a float32 replacement.
     pub fn vector_version(&mut self, version: VectorVersion) -> &mut Self {
         self.vector_version = version;
+        self
+    }
+
+    /// Set native pre-allocation response and per-cell decoding budgets.
+    ///
+    /// `None` (the default) leaves decoding unlimited; zero is a real bound,
+    /// not an unlimited sentinel. Accounting is conservative: the response
+    /// budget includes consumed TDS payload and reservations for decoded values,
+    /// metadata and row storage. It is not a wire-size or serialized-output cap.
+    ///
+    /// One response budget covers all result sets and unread-result drains.
+    /// Exceeding either budget returns a structured [`crate::TdsError::DecodeLimitExceeded`]
+    /// and retires the connection. Keep a separate application output budget.
+    pub fn decode_limits(&mut self, limits: Option<DecodeLimits>) -> &mut Self {
+        self.decode_limits = limits;
         self
     }
 
@@ -555,6 +573,7 @@ impl Config {
 
         ctx.multi_subnet_failover = Some(self.multi_subnet_failover);
         ctx.vector_version = self.vector_version;
+        ctx.decode_limits = self.decode_limits.map(Box::new);
         ctx.security_context_provider = self
             .security_context_provider
             .as_ref()
@@ -643,6 +662,32 @@ mod tests {
         for version in [VectorVersion::Off, VectorVersion::V1, VectorVersion::V2] {
             cfg.vector_version(version);
             assert_eq!(cfg.clone().to_client_context().vector_version, version);
+        }
+    }
+
+    #[test]
+    fn decode_limits_preserve_defaults_values_cloning_and_explicit_removal() {
+        let mut cfg = Config::new();
+        assert!(cfg.to_client_context().decode_limits.is_none());
+        for limits in [
+            Some(DecodeLimits {
+                max_response_bytes: 2_162_688,
+                max_column_bytes: 4096,
+            }),
+            Some(DecodeLimits {
+                max_response_bytes: 0,
+                max_column_bytes: 0,
+            }),
+            None,
+        ] {
+            cfg.decode_limits(limits);
+            let cloned = cfg.clone();
+            for config in [&cfg, &cloned] {
+                assert_eq!(
+                    config.to_client_context().decode_limits.as_deref(),
+                    limits.as_ref()
+                );
+            }
         }
     }
 

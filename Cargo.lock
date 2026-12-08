@@ -951,8 +951,7 @@ dependencies = [
 [[package]]
 name = "mssql-tds"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "812c3993a5f6d98e14da9d8ab0bf9f9f536e49c18240f34af9bae301e4d35ae8"
+source = "git+https://github.com/uc-msft/mssql-rs.git?rev=66afb8bc7e6edda47e44a78d952ce97e8142f8e9#66afb8bc7e6edda47e44a78d952ce97e8142f8e9"
 dependencies = [
  "async-trait",
  "bigdecimal",

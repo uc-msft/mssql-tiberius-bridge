@@ -113,6 +113,10 @@ pub use config::{AuthMethod, Config, EncryptionLevel, Transport, VectorVersion};
 pub use error::{Error, Result, SqlErrorInfo, SqlInfoMessage, SqlServerDiagnostics};
 /// Cooperative cancellation; keep polling the operation to finish ATTENTION cleanup.
 pub use mssql_tds::core::CancelHandle;
+/// Native pre-allocation decoding budgets and the scope of a rejected reservation.
+pub use mssql_tds::decode_limits::{DecodeLimitKind, DecodeLimits};
+/// Native driver errors, including structured decode-limit details inside [`Error::Tds`].
+pub use mssql_tds::error::Error as TdsError;
 pub use pool::{Pool, PooledConnection, RecyclingMethod, TdsManager};
 pub use prepared::PreparedStatement;
 pub use query::{DebugParams, ExecuteResult, JsonValue, QueryResult, ToSql};

@@ -102,8 +102,8 @@ impl Error {
 
     /// Whether this error indicates an unusable connection.
     ///
-    /// Transport/protocol failures, unsuccessful recovery/reset, and server
-    /// severity 20 or higher require discarding the client. A settled request
+    /// Decode-limit and transport/protocol failures, unsuccessful recovery/reset,
+    /// and server severity 20 or higher require discarding the client. A settled request
     /// timeout or cancellation alone does not establish that the connection died.
     /// A `false` result is not proof of health: always consult
     /// [`Client::is_connection_dead`](crate::Client::is_connection_dead), which
@@ -117,6 +117,7 @@ impl Error {
                 | NativeError::ConnectionError(_)
                 | NativeError::ConnectionClosed(_)
                 | NativeError::ProtocolError(_)
+                | NativeError::DecodeLimitExceeded { .. }
                 | NativeError::TlsError(_)
                 | NativeError::TlsHandshakeError { .. }
                 | NativeError::SessionRecoveryFailed { .. }
@@ -226,6 +227,31 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    #[test]
+    fn decode_limit_errors_preserve_details_and_are_fatal_not_transient() {
+        use crate::{DecodeLimitKind, TdsError};
+
+        for kind in [DecodeLimitKind::Response, DecodeLimitKind::Column] {
+            let error = Error::from(TdsError::DecodeLimitExceeded {
+                kind,
+                limit: 2_162_688,
+                attempted: 2_162_689,
+            });
+            assert!(error.is_connection_dead());
+            assert!(!error.is_transient());
+            assert_eq!(error.code(), None);
+            assert!(error.sql_errors().is_empty());
+            assert!(matches!(
+                error.source().and_then(|source| source.downcast_ref::<TdsError>()),
+                Some(TdsError::DecodeLimitExceeded {
+                    kind: actual_kind,
+                    limit: 2_162_688,
+                    attempted: 2_162_689,
+                }) if *actual_kind == kind
+            ));
+        }
+    }
 
     fn server_error(number: u32, class: i32) -> SqlErrorInfo {
         SqlErrorInfo {

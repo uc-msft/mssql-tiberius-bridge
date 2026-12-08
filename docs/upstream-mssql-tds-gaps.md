@@ -2,11 +2,20 @@
 
 ## Pre-allocation response and column limits
 
-Published `mssql-tds` 0.4.0 (source revision
-`02d8a71b2588f5c700cbad637daccc242847c021`) exposes no caller-configurable
-response/column decoding budget. This is a prerequisite for safely exposing
-arbitrary SQL under an allocation cap, not something the bridge's row/output
-limit can supply.
+Published `mssql-tds` 0.4.0 (package-declared source revision
+`02d8a71b2588f5c700cbad637daccc242847c021`, unavailable as a reachable Git commit)
+exposes no caller-configurable
+response/column decoding budget. A native pre-allocation budget is required
+for this protection; a bridge row/output limit cannot supply it.
+
+The bridge now pins both native dependency declarations to
+[`uc-msft/mssql-rs` at `66afb8bc7e6edda47e44a78d952ce97e8142f8e9`](https://github.com/uc-msft/mssql-rs/commit/66afb8bc7e6edda47e44a78d952ce97e8142f8e9).
+The package remains 0.4.0, not 0.6.0. Its reachable baseline
+`a08c47b212fa2565073daa5f71887363ccf60ae0` matches all 170 comparable published
+package files, with the root license added. See the pinned native
+[budget contract](https://github.com/uc-msft/mssql-rs/blob/66afb8bc7e6edda47e44a78d952ce97e8142f8e9/mssql-tds/docs/connection-behavior.md#native-decoding-budgets).
+This exact Git dependency propagates to consumers; a dependency-local
+`[patch.crates-io]` would not.
 
 In the native `src/datatypes/decoder.rs`, `read_plp_bytes` allocates known-length
 PLP values, `read_plp_chunks_unknown_len` grows unknown-length values, and legacy
@@ -15,18 +24,43 @@ are not a caller's response budget. `RowWriter::value_destination` only offers
 storage for known-length PLP values; it cannot reject arbitrary allocation and
 does not cover unknown-length PLP or legacy LOBs.
 
-The native dependency must account for each value before allocation/reservation,
-including decoded expansion such as float16-to-f32, and share a bounded budget
-across metadata, values, result sets, and drained/skipped data. It must retire a
-connection after a limit error, including errors during `close_query` or pool
-recycling, so a partially consumed response is never reused. Bridge string
-transcoding and JSON parsing also allocate after decoding; keep a separate
-application output budget.
+The bounded-decoding native API adds `mssql_tds::decode_limits::DecodeLimits`
+with public `max_response_bytes: usize` and `max_column_bytes: usize` fields.
+`ClientContext::decode_limits` is `Option<Box<DecodeLimits>>`. The bridge
+reexports the limit types and provides
+`Config::decode_limits(&mut self, Option<DecodeLimits>) -> &mut Self`;
+`None` remains the default. Zero is a real bound, not an unlimited sentinel:
+zero response rejects the first consumed payload byte, while zero column
+permits only NULL/empty values requiring zero reservation.
 
-No bridge `decode_limits` option is exposed against 0.4.0: the required native
-API and error contract must land and be verified first. `SET TEXTSIZE`,
-post-decoding checks, truncating serialized output, and row streaming are not
-equivalent safeguards.
+The accounting is deliberately conservative:
+
+- The response budget includes consumed TDS payload (not packet headers),
+  expanded values, metadata, row storage and decryption allowances.
+- The column budget covers expanded-value reservations independently for each
+  cell/output parameter. It does not also charge that value's wire bytes.
+- UTF-16/XML reserves three bytes per rounded-up UTF-16 code unit, including an
+  odd trailing byte: `3 * input_bytes.div_ceil(2)`. Rounding is cumulative
+  across PLP chunks, not repeated for each chunk. Codepage strings reserve
+  three times the input bytes; vectors reserve twice their byte length.
+- Next-result, skip, `close_query`, ATTENTION and recycle drains preserve the
+  original response budget. Only a successful new-command boundary resets it.
+
+The structured native error is `DecodeLimitExceeded { kind, limit, attempted }`,
+with `kind: DecodeLimitKind::{Response, Column}` and `usize` byte counts.
+`attempted` is the rejected cumulative total for that budget, not the bytes
+successfully returned. The bridge preserves this as
+`Error::Tds(TdsError::DecodeLimitExceeded { .. })`, with fatal/nontransient
+classification. Native rejection closes the socket and marks it known-dead
+before returning, including drain failures. If cancellation settlement hits a
+limit, the limit error takes precedence over the triggering cancellation.
+
+These budgets are not exact wire, CSV or UTF-8 output limits and do not cap
+total process memory. Bridge conversions and application JSON parsing can
+allocate after decoding; keep a separate output budget. `SET TEXTSIZE`,
+post-decoding checks, truncating output and row streaming are not equivalent
+pre-allocation safeguards. A failed response may follow a committed write,
+so connection retirement is not permission to retry it.
 
 ## Float16 wire negotiation and acceptance
 

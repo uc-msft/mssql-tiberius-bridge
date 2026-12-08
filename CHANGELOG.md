@@ -13,6 +13,11 @@ when the Release PR is opened.
 
 ### Added
 
+- Optional native response/column decoding budgets through
+  `Config::decode_limits`, with unchanged unlimited defaults and explicit zero
+  bounds. Structured `DecodeLimitExceeded` errors remain fatal/nontransient,
+  including failures during unread-result drains and pool recycling.
+- Root reexports for `DecodeLimits`, `DecodeLimitKind`, and `TdsError`.
 - Explicit native `JsonValue` bindings and reads, preserving JSON values versus
   typed SQL NULL without changing bare `serde_json::Value` compatibility.
 - Validated `VectorValue` float32/float16 bindings, native reads, shaped NULLs,
@@ -42,8 +47,9 @@ when the Release PR is opened.
 - Native float16 transport needs negotiated V2, not just float16 SQL storage.
   CU10 acceptance negotiated V1. An Azure SQL Database dev target passed the
   opt-in V2 acceptance; this does not establish V2 support on SQL Server 2025.
-- `mssql-tds` remains at 0.4.0, without caller-configurable pre-allocation
-  response/column limits. Streaming and output truncation are not substitutes.
+- Decode budgets require the bounded-decoding native revision, not the
+  published upstream 0.4.0 package. Their conservative reservations do not
+  replace application output limits or bound total process memory.
 
 ## [0.3.0](https://github.com/saurabh500/mssql-tiberius-bridge/compare/v0.2.0...v0.3.0) - 2026-11-07
 

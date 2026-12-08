@@ -302,12 +302,48 @@ and maximum live source rows; row retention is not a measurement of total
 process memory or a per-value allocation ceiling. Compare repeated runs of
 both paths before drawing throughput conclusions.
 
-`mssql-tds` 0.4.0 has **no caller-configured pre-allocation response or column
-budget**. Row streaming, output truncation, `SET TEXTSIZE`, and post-decoding
-checks do not protect against allocation of a large individual value or
-metadata. Do not expose unrestricted SQL on the assumption that these APIs
-enforce such a cap. A native decoder limit covering all allocation and drain
-paths is still required; see [the dependency gap](docs/upstream-mssql-tds-gaps.md#pre-allocation-response-and-column-limits).
+### Inbound decoding budgets
+
+`Config::decode_limits` forwards native pre-allocation budgets. Leave the
+default `None` for unlimited decoding, or configure a separate bounded pool:
+
+```rust
+use mssql_tiberius_bridge::{Config, DecodeLimits};
+
+let regular = Config::new();
+let mut bounded = regular.clone();
+bounded.decode_limits(Some(DecodeLimits {
+    max_response_bytes: 2_162_688,
+    max_column_bytes: 2_162_688,
+}));
+```
+
+The column budget applies independently to each cell/output parameter. The
+response budget spans every result set and unread-result drain for a command;
+it resets only at a successful new-command boundary. Zero is a real bound,
+not an unlimited sentinel; use `decode_limits(None)` to remove configured limits.
+Configuration changes affect new connections, not an already-connected client.
+
+These are **conservative native decoding budgets**, not wire, CSV, UTF-8 output
+or process-RSS limits. Response accounting includes consumed TDS payload
+(excluding packet headers) plus value, metadata, row-storage and decryption
+reservations. Unicode reservations round up complete UTF-16 code units,
+including malformed trailing bytes. Keep a separate application output budget;
+application conversions and JSON parsing can allocate outside the decoder.
+
+Limit failures preserve
+`Error::Tds(TdsError::DecodeLimitExceeded { kind, limit, attempted })`.
+`DecodeLimitKind` and `TdsError` are available at the crate root.
+`attempted` reports the rejected budget total, not bytes successfully returned.
+Such errors retire the connection, including failures while draining or
+recycling; `is_connection_dead()` is true and `is_transient()` is false.
+Do not return a partial result as success or automatically retry a write whose
+response exceeded a budget.
+
+Published upstream `mssql-tds` 0.4.0 lacks these APIs; the bounded-decoding
+dependency revision is required. Streaming, `SET TEXTSIZE` and output
+truncation are not substitutes. See
+[native limit semantics](docs/upstream-mssql-tds-gaps.md#pre-allocation-response-and-column-limits).
 
 ## Spatial values
 
