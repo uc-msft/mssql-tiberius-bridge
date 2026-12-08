@@ -51,20 +51,44 @@ and retain strict native-type and rounding assertions. Run them with
 before claiming float16 transport acceptance or removing an application's
 explicit CAST/text path. No negotiation override or implicit fallback is used.
 
-## `ColumnMetadata::get_precision() -> Option<u8>`
+## Prepared table-valued parameters
 
-Upstream tracking: saurabh500/mssql-rs#2.
+Ordinary TVP RPCs work on published 0.4.0. The bridge's eager prepared API uses
+`execute_stored_procedure("sp_execute", ...)`, which emits a named RPC. SQL Server
+2025 CU10 rejects its named TVP argument with error 349; sending all values
+positionally through that named RPC instead produces error 8144.
 
-Bridge issue #63 needs DECIMAL/NUMERIC precision metadata. `mssql-tds` already stores precision in the private `TypeInfoVariant::VarLenPrecisionScale` variant and exposes `get_scale()`, but there is no matching public precision accessor.
+A diagnostic against the same bridge-issued handle succeeded when using the
+native numeric `RpcProcs::Execute` operation. That path is only accessible for
+raw handles through private or `test-util` APIs (`register_prepared_handle_for_test`
+and `execute_sp_execute_for_test`), not supported production APIs. The public
+managed `PreparedStatement` API prepares lazily and hides its raw server handle;
+switching to it would change the bridge's eager-prepare/handle contract.
 
-## `MultiPartName` accessors
+The dependency needs a public operation to execute an existing raw handle via
+numeric Execute RPC, or an equivalent supported eager-handle adoption API.
+The bridge does not enable `test-util` in production, synthesize protocol packets,
+or fall back to SQL text. Preparation rejects TVPs locally until that API exists;
+ordinary, streamed and compatibility TVP calls remain supported.
 
-Upstream tracking: saurabh500/mssql-rs#3.
+## Precision metadata (resolved in 0.4.0)
 
-Bridge issue #63 needs four-part source table names. `ColumnMetadata::multi_part_name` is public, but the upstream `MultiPartName` fields are `pub(crate)` and there are no accessors, so the bridge cannot re-expose a stable `MultiPartName` without parsing formatted output.
+Published 0.4.0 exposes `ColumnMetadata::get_precision() -> Option<u8>`.
+`Column::precision()` forwards this getter: decimal/numeric use the declared
+precision, money/smallmoney use the native getter's fixed precisions, and
+unrelated types return `None`. No precision is inferred from decoded values.
 
-## Public `ColumnMetadata`/`TypeInfo` construction for tests
+## Source-table names (bridge-only follow-up)
 
-Upstream tracking: saurabh500/mssql-rs#4.
+Published 0.4.0 already exposes `MultiPartName` component getters. The bridge
+still leaves `Column::multi_part_name()` unpopulated; forwarding those names
+would be bridge-local work, not an upstream getter dependency. No formatted
+output needs to be parsed.
 
-Bridge issue #63 would benefit from downstream unit tests that construct `ColumnMetadata` directly. Today `TypeInfo::type_info_variant` is private and there is no public constructor, so bridge tests cannot synthesize scale/collation/PLP metadata without a live TDS parser path.
+## Metadata construction for tests (resolved in 0.4.0)
+
+Published 0.4.0 provides validated `TypeInfo` constructors, including
+`var_len_precision_scale`, plus metadata fixtures under its `test-util` feature.
+The bridge's dev-dependency enables that feature. Tests can update those
+fixtures through the public fields without constructing private wire variants
+or depending on a live parser for every metadata case.

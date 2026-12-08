@@ -476,6 +476,12 @@ impl<'a> IntoSql<'a> for crate::vector::VectorValue {
     }
 }
 
+impl<'a> IntoSql<'a> for SqlType {
+    fn into_sql(self) -> ColumnData<'a> {
+        ColumnData::from_native(self)
+    }
+}
+
 #[cfg(feature = "time")]
 impl_into_sql_native!(
     time::Date => ColumnData::Date(None),

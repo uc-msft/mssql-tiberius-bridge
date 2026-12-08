@@ -93,6 +93,107 @@ impl BulkLoadRow for TrackedRow {
     }
 }
 
+struct MeasuredRow {
+    person: Person,
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for MeasuredRow {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl BulkLoadRow for MeasuredRow {
+    async fn write_to_packet(
+        &self,
+        writer: &mut StreamingBulkLoadWriter<'_>,
+        column_index: &mut usize,
+    ) -> TdsResult<()> {
+        self.person.write_to_packet(writer, column_index).await
+    }
+}
+
+/// Run each path in a separate process under an OS peak-RSS measurement tool.
+/// The shared input, schema, batching, and row-retention instrumentation are identical.
+async fn million_row_bulk_measurement(native: bool) {
+    std::env::var("TEST_DB_PASSWORD").expect("million-row acceptance requires SQL Server");
+    let mut client = Client::connect(&test_config()).await.expect("connect");
+    client
+        .execute(
+            "CREATE TABLE #BulkMillion (id int NOT NULL, name nvarchar(128) NOT NULL)",
+            &[],
+        )
+        .await
+        .expect("create owned table");
+    let live = Arc::new(AtomicUsize::new(0));
+    let peak = AtomicUsize::new(0);
+    let rows = (0..1_000_000).map(|id| {
+        let count = live.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(count, Ordering::SeqCst);
+        MeasuredRow {
+            person: Person {
+                id,
+                name: "x".repeat(128),
+            },
+            live: Arc::clone(&live),
+        }
+    });
+    let started = std::time::Instant::now();
+    let result = if native {
+        mssql_tds::connection::bulk_copy::BulkCopy::new(client.inner_mut(), "#BulkMillion")
+            .batch_size(10_000)
+            .table_lock(true)
+            .timeout(std::time::Duration::from_secs(180))
+            .write_to_server_zerocopy(rows)
+            .await
+            .expect("native bulk baseline")
+    } else {
+        client
+            .bulk_insert("#BulkMillion")
+            .batch_size(10_000)
+            .table_lock(true)
+            .timeout(std::time::Duration::from_secs(180))
+            .send(rows)
+            .await
+            .expect("bridge bulk acceptance")
+    };
+    let elapsed = started.elapsed();
+    assert_eq!(result.rows_affected, 1_000_000);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert!(peak.load(Ordering::SeqCst) <= 2);
+    let rows = client
+        .simple_query("SELECT COUNT_BIG(*) AS n FROM #BulkMillion")
+        .await
+        .expect("verify persisted rows")
+        .into_first_result();
+    assert_eq!(
+        rows.first().expect("count").get::<i64, _>("n"),
+        Some(1_000_000)
+    );
+    println!(
+        "BULK_ACCEPTANCE path={} rows=1000000 batch_size=10000 payload_chars=128 \
+         elapsed_seconds={:.6} rows_per_second={:.0} peak_live_rows={}",
+        if native { "native" } else { "bridge" },
+        elapsed.as_secs_f64(),
+        1_000_000.0 / elapsed.as_secs_f64(),
+        peak.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "million-row measurement; use an owned idle SQL Server and measure process peak RSS"]
+async fn million_row_bridge_bulk_acceptance() {
+    million_row_bulk_measurement(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "million-row baseline; run separately with the same fixture and process RSS measurement"]
+async fn million_row_native_bulk_baseline() {
+    million_row_bulk_measurement(true).await;
+}
+
 #[tokio::test]
 async fn iterator_bulk_does_not_retain_the_input_across_batches() {
     let mut client = Client::connect(&test_config()).await.expect("connect");

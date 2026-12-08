@@ -224,6 +224,12 @@ impl std::fmt::Debug for dyn ToSql + '_ {
     }
 }
 
+impl ToSql for SqlType {
+    fn to_sql(&self) -> SqlType {
+        self.clone()
+    }
+}
+
 pub struct DebugParams<'a>(pub &'a [&'a dyn ToSql]);
 
 impl std::fmt::Debug for DebugParams<'_> {

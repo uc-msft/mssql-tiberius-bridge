@@ -19,6 +19,17 @@ when the Release PR is opened.
   and bulk-row conversions. `Config::vector_version` exposes Off/V1/V2 while
   retaining the V2 default.
 - Structured SQL Server diagnostics and client INFO-message accessors.
+- SQL-number predicates for unique violations, deadlocks and lock timeouts,
+  plus conservative connection-failure and transient-condition classification.
+- A typed `TvpBuilder` producing native table parameters, with local metadata,
+  shape, type and exact numeric/temporal validation; native `SqlType` values
+  also bind through ordinary, streamed and compatibility query APIs.
+  Prepared TVPs fail locally with an explicit native API limitation instead of
+  sending an unsupported named `sp_execute` RPC.
+- Declared `Column::precision()` metadata through the public native getter.
+- Blocking Rust 1.97.0/current-stable CI, advisory beta, feature combinations,
+  and a SQL Server 2025 CU10 + FTS Enterprise Developer fixture alongside stock.
+- Opt-in million-row bulk acceptance and native-baseline measurements.
 - Native execution options and cooperative cancellation for buffered and
   streamed queries, plus explicit unread-result cancellation.
 - Borrowed transaction guards with explicit commit/rollback and fail-closed

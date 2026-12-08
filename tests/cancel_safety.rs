@@ -232,20 +232,26 @@ async fn native_timeout_covers_result_collection() {
     let Some(mut client) = live_client().await else {
         return;
     };
+    // SQL Server can end a WAITFOR early under worker pressure; the batch must
+    // remain pending until the client timeout, not a server-side delay, ends it.
     let result = timeout(
         IO_BOUND,
         client.simple_query_with_options(
             "SELECT 1; RAISERROR ('flush', 0, 1) WITH NOWAIT; \
-             WAITFOR DELAY '00:00:05'; SELECT 2",
+             WHILE 1 = 1 WAITFOR DELAY '00:00:05'",
             ExecuteOptions::new().timeout_secs(1),
         ),
     )
     .await
     .expect("native timeout did not settle");
-    assert!(matches!(
-        result,
-        Err(Error::Tds(mssql_tds::error::Error::TimeoutError(_)))
-    ));
+    assert!(
+        matches!(
+            result,
+            Err(Error::Tds(mssql_tds::error::Error::TimeoutError(_)))
+        ),
+        "expected the native request timeout, got error {:?}",
+        result.as_ref().err()
+    );
     assert_select_one(&mut client).await;
 }
 

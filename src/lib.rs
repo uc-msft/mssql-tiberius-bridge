@@ -97,6 +97,7 @@ pub mod row;
 #[cfg(feature = "serde")]
 pub mod serde_de;
 pub mod transaction;
+pub mod tvp;
 pub mod vector;
 
 // Re-exports for ergonomic top-level access.
@@ -117,6 +118,7 @@ pub use prepared::PreparedStatement;
 pub use query::{DebugParams, ExecuteResult, JsonValue, QueryResult, ToSql};
 pub use row::{ColumnIndex, FromSql, Row};
 pub use transaction::{Transaction, TransactionIsolationLevel};
+pub use tvp::{TvpBuilder, TvpColumnDef, TvpTypeName};
 pub use vector::{VectorBaseType, VectorValue};
 
 // Re-export mssql-tds types that consumers might need for advanced use.
@@ -131,3 +133,6 @@ pub use mssql_tds::datatypes::column_values::ColumnValues;
 /// Decimal/Numeric value representation from mssql-tds.
 /// Returned inside `ColumnValues::Decimal` and `ColumnValues::Numeric`.
 pub use mssql_tds::datatypes::decoder::DecimalParts;
+/// Native parameter values, including the output of [`TvpBuilder::build`].
+/// Prefer validated bridge wrappers for JSON and vectors.
+pub use mssql_tds::datatypes::sqltypes::SqlType;

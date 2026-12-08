@@ -8,12 +8,24 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  SA_PASSWORD: "Strong!Pass123"
 
 jobs:
   test:
-    name: Test
+    name: Test (${{ matrix.toolchain }}, ${{ matrix.fixture }})
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.toolchain == 'beta' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.97.0", stable, beta]
+        fixture: [stock, sql2025-fts]
+        exclude:
+          - toolchain: beta
+            fixture: stock
+    env:
+      # Explicitly override rust-toolchain.toml for stable/beta matrix entries.
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
 
     steps:
       - uses: actions/checkout@v4
@@ -22,11 +34,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config libkrb5-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.97.0
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy, llvm-tools-preview
 
+      - name: Record toolchain
+        run: rustc --version && cargo --version
+
       - name: Install cargo-llvm-cov
+        if: matrix.toolchain == '1.97.0' && matrix.fixture == 'stock'
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Cache cargo
@@ -36,9 +53,20 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          key: ${{ runner.os }}-cargo-${{ matrix.toolchain }}-${{ matrix.fixture }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-${{ matrix.toolchain }}-${{ matrix.fixture }}-
+
+      - name: Configure disposable test credentials
+        run: |
+          set -euo pipefail
+          password="$(openssl rand -base64 36)Aa1!"
+          echo "::add-mask::$password"
+          echo "SA_PASSWORD=$password" >> "$GITHUB_ENV"
+
+      - name: Build SQL Server 2025 FTS fixture
+        if: matrix.fixture == 'sql2025-fts'
+        run: docker build --file .github/sql2025-fts.Dockerfile --tag bridge-sql-fts:ci .github
 
       # ── TLS provisioning for the SQL Server container ──
       #
@@ -87,23 +115,34 @@ jobs:
           openssl x509 -in mssql.pem -noout -subject -issuer -ext subjectAltName,basicConstraints
 
       - name: Start SQL Server with TLS
+        env:
+          MSSQL_SA_PASSWORD: ${{ env.SA_PASSWORD }}
         run: |
           set -euo pipefail
+          image=mcr.microsoft.com/mssql/server:2025-latest
+          edition=Developer
+          if [[ "${{ matrix.fixture }}" == "sql2025-fts" ]]; then
+            image=bridge-sql-fts:ci
+            edition=EnterpriseDeveloper
+          fi
           docker run -d --name mssql \
             -e ACCEPT_EULA=Y \
-            -e MSSQL_SA_PASSWORD="$SA_PASSWORD" \
-            -e MSSQL_PID=Developer \
+            -e MSSQL_SA_PASSWORD \
+            -e MSSQL_PID="$edition" \
+            -e MSSQL_MEMORY_LIMIT_MB=2048 \
             -p 1433:1433 \
             -v "$RUNNER_TEMP/mssql-tls":/etc/ssl/mssql:ro \
             -v "$RUNNER_TEMP/mssql-tls/mssql.conf":/var/opt/mssql/mssql.conf:ro \
-            mcr.microsoft.com/mssql/server:2025-latest
+            "$image"
 
       - name: Wait for SQL Server
+        env:
+          SQLCMDPASSWORD: ${{ env.SA_PASSWORD }}
         run: |
           set -eu
           for i in $(seq 1 60); do
-            if docker exec mssql /opt/mssql-tools18/bin/sqlcmd \
-                -S localhost -U sa -P "$SA_PASSWORD" -C \
+            if docker exec -e SQLCMDPASSWORD mssql /opt/mssql-tools18/bin/sqlcmd \
+                -S localhost -U sa -C \
                 -Q 'SELECT 1' >/dev/null 2>&1; then
               echo "SQL Server is ready (attempt $i)"
               exit 0
@@ -113,6 +152,19 @@ jobs:
           echo "SQL Server failed to become ready"
           docker logs mssql || true
           exit 1
+
+      - name: Verify SQL Server 2025 Enterprise Developer and FTS
+        if: matrix.fixture == 'sql2025-fts'
+        env:
+          SQLCMDPASSWORD: ${{ env.SA_PASSWORD }}
+        run: |
+          set -euo pipefail
+          docker exec -e SQLCMDPASSWORD mssql /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -C -b \
+            -Q "IF CONVERT(int, SERVERPROPERTY('ProductMajorVersion')) <> 17 THROW 51000, 'SQL Server 2025 is required', 1;
+                IF CONVERT(nvarchar(128), SERVERPROPERTY('Edition')) NOT LIKE 'Enterprise Developer%' THROW 51000, 'Enterprise Developer is required', 1;
+                IF ISNULL(FULLTEXTSERVICEPROPERTY('IsFullTextInstalled'), 0) <> 1 THROW 51000, 'Full Text Search is required', 1;
+                SELECT SERVERPROPERTY('ProductVersion') AS version, SERVERPROPERTY('Edition') AS edition, FULLTEXTSERVICEPROPERTY('IsFullTextInstalled') AS fts;"
 
       - name: Verify SQL Server is presenting our cert
         # `openssl s_client` against the TDS port speaks plain TLS thanks to
@@ -140,30 +192,24 @@ jobs:
             -Q 'ALTER DATABASE SCOPED CONFIGURATION SET PREVIEW_FEATURES = ON;'
 
       - name: Check formatting
+        if: matrix.toolchain == '1.97.0'
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      - name: Unit tests
-        run: cargo test --lib
-
-      - name: Unit tests (serde feature)
-        run: cargo test --lib --features serde
-
-      - name: Unit tests (arrow feature)
-        run: cargo test --lib --features arrow
-
-      - name: Doc tests
-        run: cargo test --doc
-
-      - name: Doc tests (serde feature)
-        run: cargo test --doc --features serde
-
-      - name: Doc tests (arrow feature)
-        run: cargo test --doc --features arrow
+      - name: Unit and doc tests across feature combinations
+        run: |
+          set -euo pipefail
+          cargo test --locked --lib
+          cargo test --locked --doc
+          for features in serde arrow time jiff time,jiff serde,arrow,time,jiff; do
+            cargo test --locked --lib --features "$features"
+            cargo test --locked --doc --features "$features"
+          done
 
       - name: All public features with coverage (minimum 90%)
+        if: matrix.toolchain == '1.97.0' && matrix.fixture == 'stock'
         env:
           TEST_DB_HOST: localhost
           TEST_DB_PORT: 1433
@@ -174,15 +220,31 @@ jobs:
           # Strict-mode tests. The cert was generated with CA:TRUE above so
           # rustls accepts it as a root.
           TEST_DB_CA: ${{ runner.temp }}/mssql-tls/mssql.pem
-        run: cargo llvm-cov --all-targets --features arrow,serde,time,jiff --fail-under-lines 90 --lcov --output-path lcov.info
+        run: cargo llvm-cov --locked --all-targets --features arrow,serde,time,jiff --fail-under-lines 90 --lcov --output-path lcov.info
+
+      - name: All public features against SQL Server
+        if: matrix.toolchain != '1.97.0' || matrix.fixture != 'stock'
+        env:
+          TEST_DB_HOST: localhost
+          TEST_DB_PORT: 1433
+          TEST_DB_USER: sa
+          TEST_DB_PASSWORD: ${{ env.SA_PASSWORD }}
+          TEST_DB_NAME: bridge_native_ci
+          TEST_DB_CA: ${{ runner.temp }}/mssql-tls/mssql.pem
+        run: cargo test --locked --all-targets --features arrow,serde,time,jiff
 
       - name: SQL Server logs (on failure)
         if: failure()
         run: docker logs mssql || true
 
       - name: Upload coverage to Codecov
+        if: matrix.toolchain == '1.97.0' && matrix.fixture == 'stock'
         uses: codecov/codecov-action@v4
         with:
           files: lcov.info
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Remove disposable SQL Server
+        if: always()
+        run: docker rm --force mssql

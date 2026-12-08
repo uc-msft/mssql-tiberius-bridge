@@ -22,8 +22,10 @@ A tiberius-compatible API bridge over Microsoft's [`mssql-tds`](https://crates.i
 
 ## Quick Start
 
-Requires Rust 1.97 or newer and uses edition 2024. Repository development and
-GitHub Actions use the pinned Rust 1.97.0 toolchain.
+Requires Rust 1.97 or newer and uses edition 2024. Repository development pins
+Rust 1.97.0. CI blocks on both 1.97.0 and current stable, with advisory beta
+coverage. It checks feature combinations and retains stock SQL Server coverage
+alongside SQL Server 2025 CU10 + FTS, running as Enterprise Developer.
 
 Add `mssql-tiberius-bridge = "0.3.0"` to your Cargo dependencies. The bridge
 uses `mssql-tds` 0.4.0 from crates.io. APIs listed under
@@ -154,6 +156,56 @@ errors return `None`. Statement INFO messages are retained on the client:
 read `info_messages()` or `take_info_messages()` before the next command clears
 them. Login diagnostics can carry INFO messages inside the error.
 
+`is_unique_violation()` recognizes 2627/2601, `is_deadlock()` recognizes 1205,
+and `is_lock_timeout()` recognizes 1222 anywhere in the error collection.
+`Error::is_connection_dead()` recognizes fatal server, transport, protocol and
+reset/recovery failures; `Client::is_connection_dead()` remains the authoritative
+observed client state. `is_transient()` identifies potentially temporary SQL
+service/locking and selected transport failures, **not permission to replay a
+write**. Check transaction state, uncertain outcomes, idempotency, and the
+remaining deadline before deciding whether any retry is safe.
+
+`Column::precision()` now forwards the native 0.4.0 metadata getter. It reports
+declared decimal/numeric precision, fixed money/smallmoney precision, and `None`
+for unrelated types, including when a numeric row value is SQL NULL.
+
+## Table-valued parameters
+
+`TvpBuilder::new(TvpTypeName, Vec<TvpColumnDef>)` validates an existing local
+table type's name and column definitions. `push_row(&[&dyn ToSql])` validates
+row width, types, Unicode/binary lengths and exact numeric/temporal rescaling;
+rejected rows are not appended. `build()` returns native `SqlType::Table`,
+accepted by ordinary, streamed and compatibility queries.
+
+```rust
+use mssql_tiberius_bridge::{SqlType, TvpBuilder, TvpColumnDef, TvpTypeName};
+
+// CREATE TYPE dbo.ItemList AS TABLE (id int, note nvarchar(100));
+let mut table = TvpBuilder::new(
+    TvpTypeName::new(Some("dbo".into()), "ItemList".into()),
+    vec![
+        TvpColumnDef::new(SqlType::Int(None)),
+        TvpColumnDef::new(SqlType::NVarchar(None, 100)),
+    ],
+)?;
+table.push_row(&[&1_i32, &"first"])?;
+table.push_row(&[&2_i32, &None::<String>])?;
+let parameter = table.build();
+let result = client.query("SELECT * FROM @P1", &[&parameter]).await?;
+```
+
+Columns are positional, not checked against the server catalog. Native/server
+checks still own constraints and collation-dependent narrow-string limits.
+The builder rejects nested TVPs, legacy LOBs, UDTs, vectors, variants and
+DEFAULT/order hints. TVPs buffer all rows and binding clones the native value:
+use lazy bulk for large loads. This API does not replace an application's
+OPENJSON path or establish that TVPs outperform it.
+
+Prepared TVPs are rejected locally: native 0.4.0 does not expose the numeric RPC
+operation needed to execute the bridge's eager raw prepared handle with a TVP.
+Use ordinary `query`/`execute` calls instead. There is no implicit text fallback;
+see [the native API gap](docs/upstream-mssql-tds-gaps.md#prepared-table-valued-parameters).
+
 ## Native SQL Server 2025 JSON and vectors
 
 Use `JsonValue` to bind a native `json` value. The existing bare
@@ -221,6 +273,21 @@ rows per native batch, not the size of one row or column. Conversely,
 `client.bulk_insert(table).await?` creates the Tiberius-compatible
 `BulkLoadRequest`: its `send(row)` retains every row until `finalize()`.
 Use the iterator API for bounded row retention.
+
+The normal bulk regression uses 10,000 rows. Separate opt-in acceptance and
+native-baseline tests each load **1,000,000 rows**, with the same 128-character
+payload and 10,000-row batches:
+
+```sh
+cargo test --locked --release --test bulk_insert million_row_bridge_bulk_acceptance -- --ignored --exact --nocapture
+cargo test --locked --release --test bulk_insert million_row_native_bulk_baseline -- --ignored --exact --nocapture
+```
+
+Use an owned, otherwise idle SQL Server and measure each test process separately
+with an OS peak-RSS tool, excluding compilation. The tests report throughput
+and maximum live source rows; row retention is not a measurement of total
+process memory or a per-value allocation ceiling. Compare repeated runs of
+both paths before drawing throughput conclusions.
 
 `mssql-tds` 0.4.0 has **no caller-configured pre-allocation response or column
 budget**. Row streaming, output truncation, `SET TEXTSIZE`, and post-decoding

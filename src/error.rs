@@ -80,6 +80,107 @@ impl Error {
     pub fn code(&self) -> Option<u32> {
         self.sql_errors().first().map(|error| error.number)
     }
+
+    /// Whether any server error reports a duplicate unique key (2627 or 2601).
+    pub fn is_unique_violation(&self) -> bool {
+        self.sql_errors()
+            .iter()
+            .any(|error| matches!(error.number, 2627 | 2601))
+    }
+
+    /// Whether any server error reports a deadlock victim (1205).
+    pub fn is_deadlock(&self) -> bool {
+        self.sql_errors().iter().any(|error| error.number == 1205)
+    }
+
+    /// Whether any server error reports a SQL Server lock timeout (1222).
+    ///
+    /// This is distinct from a client-side request or cancellation timeout.
+    pub fn is_lock_timeout(&self) -> bool {
+        self.sql_errors().iter().any(|error| error.number == 1222)
+    }
+
+    /// Whether this error indicates an unusable connection.
+    ///
+    /// Transport/protocol failures, unsuccessful recovery/reset, and server
+    /// severity 20 or higher require discarding the client. A settled request
+    /// timeout or cancellation alone does not establish that the connection died.
+    /// A `false` result is not proof of health: always consult
+    /// [`Client::is_connection_dead`](crate::Client::is_connection_dead), which
+    /// also records interrupted I/O and failed cleanup.
+    pub fn is_connection_dead(&self) -> bool {
+        use mssql_tds::error::{BulkCopyError, Error as NativeError};
+
+        match self {
+            Self::Tds(
+                NativeError::Io(_)
+                | NativeError::ConnectionError(_)
+                | NativeError::ConnectionClosed(_)
+                | NativeError::ProtocolError(_)
+                | NativeError::TlsError(_)
+                | NativeError::TlsHandshakeError { .. }
+                | NativeError::SessionRecoveryFailed { .. }
+                | NativeError::ReconnectionValidationFailed(_)
+                | NativeError::ConnectionResetNotAcknowledged
+                | NativeError::BulkCopyError(BulkCopyError::ConnectionBroken(_)),
+            ) => true,
+            Self::Tds(NativeError::BulkCopyError(BulkCopyError::AttentionTimeout(error))) => {
+                error.connection_broken
+            }
+            _ => self.sql_errors().iter().any(|error| error.class >= 20),
+        }
+    }
+
+    /// Whether this error identifies a potentially temporary condition.
+    ///
+    /// Recognizes deadlocks, lock timeouts, known service/resource availability
+    /// errors, and selected lost/unavailable transport conditions. Authentication,
+    /// TLS configuration, syntax, validation, cancellation, and request timeouts
+    /// are not presumed transient.
+    ///
+    /// **This is not permission to retry a write.** Establish transaction and
+    /// connection state first; a lost response can conceal a committed write.
+    /// Retry only when the operation is safe to repeat and its deadline permits it.
+    pub fn is_transient(&self) -> bool {
+        use mssql_tds::error::Error as NativeError;
+        use std::io::ErrorKind;
+
+        match self {
+            Self::Tds(NativeError::Io(error)) => matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+                    | ErrorKind::Interrupted
+                    | ErrorKind::WouldBlock
+            ),
+            Self::Tds(NativeError::ConnectionClosed(_)) => true,
+            _ => self.sql_errors().iter().any(|error| {
+                matches!(
+                    error.number,
+                    233 | 1205
+                        | 1222
+                        | 4221
+                        | 10928
+                        | 10929
+                        | 40143
+                        | 40197
+                        | 40501
+                        | 40540
+                        | 40613
+                        | 42108
+                        | 42109
+                        | 49918
+                        | 49919
+                        | 49920
+                )
+            }),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -125,6 +226,110 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    fn server_error(number: u32, class: i32) -> SqlErrorInfo {
+        SqlErrorInfo {
+            message: "message text is not used for classification".into(),
+            number,
+            class,
+            state: 1,
+            server_name: None,
+            proc_name: None,
+            line_number: None,
+        }
+    }
+
+    #[test]
+    fn predicates_inspect_every_sql_error_by_number() {
+        for (number, unique, deadlock, lock_timeout, transient) in [
+            (2627, true, false, false, false),
+            (2601, true, false, false, false),
+            (1205, false, true, false, true),
+            (1222, false, false, true, true),
+            (40501, false, false, false, true),
+            (18456, false, false, false, false),
+            (4060, false, false, false, false),
+            (102, false, false, false, false),
+        ] {
+            let error = Error::from(mssql_tds::error::Error::from_sql_errors(vec![
+                server_error(3621, 10),
+                server_error(number, 16),
+            ]));
+            assert_eq!(error.code(), Some(3621));
+            assert_eq!(error.is_unique_violation(), unique, "{number}");
+            assert_eq!(error.is_deadlock(), deadlock, "{number}");
+            assert_eq!(error.is_lock_timeout(), lock_timeout, "{number}");
+            assert_eq!(error.is_transient(), transient, "{number}");
+            assert!(!error.is_connection_dead(), "{number}");
+        }
+        let error = Error::from(mssql_tds::error::Error::from_sql_errors(vec![
+            server_error(3621, 10),
+            server_error(50000, 20),
+        ]));
+        assert!(error.is_connection_dead());
+        assert!(!error.is_transient());
+    }
+
+    #[test]
+    fn transport_classification_does_not_imply_write_retry_safety() {
+        use mssql_tds::error::{
+            BulkCopyAttentionTimeoutError, BulkCopyError, Error as NativeError, TimeoutErrorType,
+        };
+        use std::io::{Error as IoError, ErrorKind};
+
+        for (native, dead, transient) in [
+            (NativeError::ConnectionClosed("closed".into()), true, true),
+            (
+                NativeError::Io(IoError::from(ErrorKind::ConnectionReset)),
+                true,
+                true,
+            ),
+            (
+                NativeError::Io(IoError::from(ErrorKind::PermissionDenied)),
+                true,
+                false,
+            ),
+            (NativeError::ProtocolError("bad frame".into()), true, false),
+            (NativeError::ConnectionResetNotAcknowledged, true, false),
+            (
+                NativeError::BulkCopyError(BulkCopyError::AttentionTimeout(
+                    BulkCopyAttentionTimeoutError::new(true),
+                )),
+                true,
+                false,
+            ),
+            (
+                NativeError::BulkCopyError(BulkCopyError::AttentionTimeout(
+                    BulkCopyAttentionTimeoutError::new(false),
+                )),
+                false,
+                false,
+            ),
+            (
+                NativeError::TimeoutError(TimeoutErrorType::String("request".into())),
+                false,
+                false,
+            ),
+            (
+                NativeError::OperationCancelledError("settled".into()),
+                false,
+                false,
+            ),
+            (
+                NativeError::UsageError("deadlock 1205".into()),
+                false,
+                false,
+            ),
+            (NativeError::CertificateExpired, false, false),
+        ] {
+            let error = Error::from(native);
+            assert_eq!(error.is_connection_dead(), dead, "{error}");
+            assert_eq!(error.is_transient(), transient, "{error}");
+            assert!(!error.is_unique_violation());
+            assert!(!error.is_deadlock());
+            assert!(!error.is_lock_timeout());
+        }
+    }
 
     #[test]
     fn structured_errors_preserve_all_server_fields_and_order() {
@@ -187,6 +392,11 @@ mod tests {
         assert_eq!(error.code(), None);
         assert!(error.sql_errors().is_empty());
         assert!(error.sql_server_diagnostics().is_none());
+        assert!(!error.is_unique_violation());
+        assert!(!error.is_deadlock());
+        assert!(!error.is_lock_timeout());
+        assert!(!error.is_connection_dead());
+        assert!(!error.is_transient());
         assert_eq!(error.to_string(), format!("TDS error: {original_message}"));
         let source = error.source().expect("TDS error should retain its source");
         assert_eq!(source.to_string(), original_message);

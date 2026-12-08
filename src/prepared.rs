@@ -79,6 +79,11 @@
 //! [`PreparedStatement::query`] / [`PreparedStatement::execute`] **must**
 //! match the prepared types — SQL Server will reject mismatched types
 //! with an RPC error.
+//!
+//! Table-valued parameters are rejected during preparation. The native 0.4.0
+//! production API cannot execute the bridge's eager raw handle using the numeric
+//! RPC operation that TVPs require. Use [`Client::query`] / [`Client::execute`]
+//! for TVPs; no SQL-text fallback or lazy re-prepare is performed.
 
 use mssql_tds::connection::tds_client::TdsClient;
 use mssql_tds::datatypes::column_values::{ColumnValues, DEFAULT_VARTIME_SCALE};
@@ -198,12 +203,11 @@ impl PreparedStatement {
     }
 
     fn sql_declaration(value: &SqlType) -> Result<String> {
-        if let SqlType::Table(name, _) = value {
-            let schema = name.schema_name.as_deref().unwrap_or("dbo");
-            return Ok(format!(
-                "{}.{} READONLY",
-                quote_identifier(schema),
-                quote_identifier(&name.type_name)
+        if matches!(value, SqlType::Table(..)) {
+            return Err(Error::Conversion(
+                "Prepared table-valued parameters require a native raw-handle RPC API \
+                 unavailable in mssql-tds 0.4.0; use Client::query or Client::execute instead"
+                    .into(),
             ));
         }
         if let SqlType::Udt(name, _) = value {
@@ -359,6 +363,18 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn prepare_rejects_table_parameters_before_sending_a_handle_request() {
+        let value = SqlType::Table(
+            crate::TvpTypeName::new(Some("dbo".into()), "Items".into()),
+            None,
+        );
+        assert!(matches!(
+            PreparedStatement::parameter_declaration(&[&value], true),
+            Err(Error::Conversion(message)) if message.contains("table-valued parameters")
+        ));
     }
 
     #[test]

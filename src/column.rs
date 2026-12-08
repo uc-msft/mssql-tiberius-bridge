@@ -197,6 +197,8 @@ pub struct Column {
     pub(crate) byte_length: usize,
     /// Decimal/numeric/time scale, when supplied by SQL Server.
     pub(crate) scale: Option<u8>,
+    /// Declared decimal/numeric precision or the fixed money precision.
+    pub(crate) precision: Option<u8>,
     /// String collation metadata, when supplied by SQL Server.
     pub(crate) collation: Option<Collation>,
     /// SQL Server user type ordinal.
@@ -261,10 +263,11 @@ impl Column {
         self.scale
     }
 
-    /// Returns decimal/numeric precision metadata, when available.
+    /// Returns declared decimal/numeric precision or the fixed money precision.
+    ///
+    /// Other types return `None`; precision is never inferred from row values.
     pub fn precision(&self) -> Option<u8> {
-        // TODO: blocked on upstream get_precision().
-        None
+        self.precision
     }
 
     /// Returns string collation metadata, when available.
@@ -309,6 +312,7 @@ impl Column {
             is_plp: meta.is_plp(),
             byte_length: meta.type_info.length,
             scale: meta.get_scale(),
+            precision: meta.get_precision(),
             collation: meta.get_collation().map(Collation::from),
             user_type: meta.user_type,
             multi_part_name: None,
@@ -329,6 +333,7 @@ impl Column {
             is_plp: false,
             byte_length,
             scale: None,
+            precision: None,
             collation: None,
             user_type: 0,
             multi_part_name: None,
@@ -399,6 +404,7 @@ mod tests {
             is_plp: true,
             byte_length: 4,
             scale: Some(2),
+            precision: None,
             collation: Some(Collation {
                 info: 0x0010_0409,
                 lcid_language_id: 1033,
@@ -454,6 +460,32 @@ mod tests {
             Column::test_column("i", ColumnType::Int4, 4).char_length(),
             None
         );
+    }
+
+    #[test]
+    fn precision_preserves_native_declarations_not_value_widths() {
+        use mssql_tds::datatypes::sqldatatypes::TypeInfo;
+
+        let mut metadata = int_columns(1).remove(0);
+        assert_eq!(Column::from_tds(&metadata).precision(), None);
+        for (data_type, length, precision, scale) in [
+            (TdsDataType::DecimalN, 9, 18, 4),
+            (TdsDataType::NumericN, 17, 38, 12),
+        ] {
+            metadata.data_type = data_type;
+            metadata.type_info =
+                TypeInfo::var_len_precision_scale(data_type, length, precision, scale)
+                    .expect("valid numeric metadata");
+            let column = Column::from_tds(&metadata);
+            assert_eq!(column.precision(), Some(precision));
+            assert_eq!(column.scale(), Some(scale));
+        }
+        for (length, precision) in [(4, 10), (8, 19)] {
+            metadata.data_type = TdsDataType::MoneyN;
+            metadata.type_info =
+                TypeInfo::var_len(TdsDataType::MoneyN, length).expect("valid money metadata");
+            assert_eq!(Column::from_tds(&metadata).precision(), Some(precision));
+        }
     }
 
     #[test]
